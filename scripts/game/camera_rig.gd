@@ -1,0 +1,122 @@
+extends Node3D
+## Три камеры (орбита / кабина / рабочая сверху) на одной Camera3D с плавным переходом.
+
+const Loader = preload("res://scripts/vehicle/loader.gd")
+const NAMES := ["Внешняя", "Кабина", "Рабочая"]
+
+var camera: Camera3D
+var target: Loader
+var view_boxes: Array[AABB] = []
+var mode := 0
+var orbit_yaw := 0.45
+var orbit_pitch := 0.42
+var distance := 12.0
+var high_height := 17.0
+var look_yaw := 0.0
+var look_pitch := -0.2
+var sensitivity := 1.0
+var _follow_yaw := 0.0
+var _focus := Vector3.ZERO
+var _blend := 1.0
+var _from := Transform3D.IDENTITY
+
+
+func _init() -> void:
+	camera = Camera3D.new()
+	camera.fov = 60.0
+	camera.near = 0.08
+	camera.far = 450.0
+	add_child(camera)
+
+
+func follow(loader: Loader) -> void:
+	target = loader
+	snap()
+
+
+func snap() -> void:
+	if target == null:
+		return
+	_follow_yaw = target.rear_heading()
+	_focus = target.center() + Vector3(0, 1.6, 0)
+	_blend = 1.0
+	update(0.016)
+
+
+func next_mode() -> void:
+	mode = (mode + 1) % 3
+	_from = camera.transform
+	_blend = 0.0
+	look_yaw = 0.0
+	look_pitch = -0.2
+
+
+func orbit(relative: Vector2) -> void:
+	var k := 0.0045 * sensitivity
+	if mode == 1:
+		look_yaw = clampf(look_yaw - relative.x * k, -2.6, 2.6)
+		look_pitch = clampf(look_pitch - relative.y * k, -0.9, 0.5)
+	else:
+		orbit_yaw = wrapf(orbit_yaw - relative.x * k, -PI, PI)
+		orbit_pitch = clampf(orbit_pitch + relative.y * k, 0.08, 1.3)
+
+
+func zoom(steps: float) -> void:
+	if mode == 2:
+		high_height = clampf(high_height + steps * 1.5, 9.0, 30.0)
+	else:
+		distance = clampf(distance + steps, 6.0, 24.0)
+
+
+func update(dt: float) -> void:
+	if target == null:
+		return
+	var forward2 := Loader.fwd(target.heading)
+	var forward := Vector3(forward2.x, 0, forward2.y)
+	_follow_yaw = lerp_angle(_follow_yaw, target.rear_heading(), minf(1.0, dt * 3.0))
+	_focus = _focus.lerp(target.center() + Vector3(0, 1.6, 0) + forward * 1.2, minf(1.0, dt * 9.0))
+	var goal: Transform3D
+	var fov := 60.0
+	if mode == 1:
+		var seat := target.model.rear.global_transform if target.is_inside_tree() else target.model.rear.transform
+		var basis := seat.basis * Basis(Vector3.UP, look_yaw) * Basis(Vector3.RIGHT, look_pitch)
+		goal = Transform3D(basis, seat * Vector3(0, 3.08, 1.3))
+		fov = 76.0
+	else:
+		var pos: Vector3
+		var look := _focus
+		if mode == 2:
+			var yaw := _follow_yaw + orbit_yaw - 0.45
+			look = target.center() + forward * 3.0
+			pos = look + Vector3(sin(yaw), 0, cos(yaw)) * high_height * 0.42 + Vector3(0, high_height, 0)
+			fov = 52.0
+		else:
+			var yaw := _follow_yaw + orbit_yaw
+			var flat := cos(orbit_pitch) * distance
+			pos = look + Vector3(sin(yaw) * flat, sin(orbit_pitch) * distance, cos(yaw) * flat)
+			pos = _avoid(look, pos)
+		goal = Transform3D(Basis.looking_at(look - pos, Vector3.UP), pos)
+		if _blend >= 1.0 and dt < 0.5:
+			var smooth := minf(1.0, dt * 10.0)
+			goal = camera.transform.interpolate_with(goal, smooth) if camera.transform.origin.distance_to(goal.origin) < 8.0 else goal
+	if _blend < 1.0:
+		_blend = minf(1.0, _blend + dt / 0.55)
+		goal = _from.interpolate_with(goal, smoothstep(0.0, 1.0, _blend))
+	camera.transform = goal.orthonormalized()
+	camera.fov = lerpf(camera.fov, fov, minf(1.0, dt * 8.0))
+	# Внутри кабины стёкла не мешают обзору
+	for glass in target.model.cab_glass:
+		glass.visible = mode != 1
+
+
+func _avoid(from: Vector3, to: Vector3) -> Vector3:
+	var best := 1.0
+	for box in view_boxes:
+		var hit: Variant = box.grow(0.3).intersects_segment(from, to)
+		if hit != null:
+			best = minf(best, from.distance_to(hit) / maxf(0.01, from.distance_to(to)))
+	var out := from.lerp(to, clampf(best - 0.02, 0.2, 1.0))
+	if best < 0.6:
+		out.y += (0.6 - best) * 5.0  # приподняться над препятствием
+	out.y = maxf(out.y, 0.9)
+	return out

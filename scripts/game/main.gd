@@ -2,6 +2,7 @@ extends Node
 ## Приложение: меню, смена, пауза, настройки, отчёт, стенд и автопроезд.
 
 const Shift = preload("res://scripts/game/shift.gd")
+const FjordShift = preload("res://scripts/fjord/fjord_shift.gd")
 const Contracts = preload("res://scripts/game/contracts.gd")
 const GameAudio = preload("res://scripts/game/audio.gd")
 const Loader = preload("res://scripts/vehicle/loader.gd")
@@ -97,7 +98,7 @@ func _clear_world() -> void:
 
 func _build_shift(index: int, vehicle := "") -> void:
 	_clear_world()
-	shift = Shift.new()
+	shift = FjordShift.new() if Contracts.LIST[index].get("location") == "fjord" else Shift.new()
 	add_child(shift)
 	shift.setup(index, settings["shadows"], vehicle_id if vehicle == "" else vehicle)
 	shift.rig.sensitivity = settings["mouse"]
@@ -111,7 +112,10 @@ func start_contract(index: int, saved := {}) -> bool:
 		# Грейдер работает повёрнутым отвалом: прямой копит вал под передними колёсами
 		shift.loader.blade_angle = deg_to_rad(30.0)
 		shift.loader.blade_angle_target = shift.loader.blade_angle
-		shift.loader.place(Contracts.START_POS, Contracts.START_HEADING)
+		if shift is FjordShift:
+			shift._place(shift.start_pos, shift.start_heading)
+		else:
+			shift.loader.place(Contracts.START_POS, Contracts.START_HEADING)
 		shift._previous_blade = shift.loader.blade_pose()
 	if not saved.is_empty():
 		ok = shift.load_state(saved)
@@ -402,6 +406,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				shift.level.zone_lines.visible = not shift.level.zone_lines.visible
 			KEY_H:
 				hud.toggle_help()
+			KEY_M:
+				hud.minimap.overview = not hud.minimap.overview
 			KEY_F9:
 				var path := hitches.dump()
 				hud.flash("Рывки записаны: %s" % path if path != "" else "Не удалось записать журнал", 5.0)
@@ -526,15 +532,42 @@ func show_contracts() -> void:
 	if state == State.RESULT:
 		state = State.MENU
 	var box := _open_screen("Заказы", "Новая смена заменит незавершённое сохранение")
+	var panel: Control = screen.get_child(1)
+	panel.position.x = 40
 	var cfg := ConfigFile.new()
 	cfg.load(PROGRESS_PATH)
+	var columns := HBoxContainer.new()
+	columns.add_theme_constant_override("separation", 28)
+	box.add_child(columns)
+	var fjord := VBoxContainer.new()
+	var yards := VBoxContainer.new()
+	columns.add_child(fjord)
+	columns.add_child(yards)
+	fjord.add_child(UI.label("НОРДВИК · БОЛЬШАЯ КАРТА У ФЬОРДА", 22, UI.AMBER))
+	yards.add_child(UI.label("ПЛОЩАДКИ", 22, UI.AMBER))
 	for i in Contracts.LIST.size():
 		var c: Dictionary = Contracts.LIST[i]
 		var best := int(cfg.get_value(c["id"], "best_pay", 0))
-		box.add_child(UI.button("%d. %s%s" % [i + 1, c["title"], "   ·  лучший %d ₽" % best if best > 0 else ""], func() -> void: show_garage(i), 760))
-		box.add_child(UI.label(c["desc"], 18, UI.MUTED))
-	box.add_child(UI.button("Назад", show_menu, 760))
+		var column := fjord if c["location"] == "fjord" else yards
+		var button := UI.button("%s%s" % [c["title"], "  ·  %d ₽" % best if best > 0 else ""], func() -> void: _open_garage(i), 700)
+		button.add_theme_font_size_override("font_size", 24)
+		column.add_child(button)
+		var note := UI.label(c["desc"], 16, UI.MUTED)
+		note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		note.custom_minimum_size.x = 700
+		column.add_child(note)
+	box.add_child(UI.button("Назад", show_menu, 700))
 	_screen_back = show_menu
+
+
+func _open_garage(index: int) -> void:
+	## Большая карта строится несколько секунд - показать это заранее.
+	if Contracts.LIST[index]["location"] == "fjord" and (shift == null or shift.contract_index != index):
+		var box := _open_screen("Нордвик", "Прокладываем дороги и засыпаем их снегом…")
+		box.add_child(UI.label(Contracts.LIST[index]["title"], 30))
+		for n in 3:
+			await get_tree().process_frame
+	show_garage(index)
 
 
 func show_garage(index: int, choice := "") -> void:
@@ -600,7 +633,7 @@ func show_garage(index: int, choice := "") -> void:
 func show_pause() -> void:
 	var box := _open_screen("Пауза", shift.contract["title"])
 	box.add_child(UI.button("Продолжить", resume))
-	var can_finish := shift.progress() >= Shift.FINISH_PROGRESS and Contracts.RETURN_ZONE.has_point(shift.loader.hinge())
+	var can_finish := shift.progress() >= Shift.FINISH_PROGRESS and shift.in_return()
 	var finish := UI.button("Сдать заказ" if can_finish else "Сдать: нужно %d%% и зелёная зона" % int(Shift.FINISH_PROGRESS * 100), finish_shift)
 	finish.disabled = not can_finish
 	box.add_child(finish)

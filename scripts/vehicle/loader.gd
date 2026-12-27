@@ -67,6 +67,9 @@ var _rear_prev := 0.0
 var render_center := Vector3.ZERO
 var render_heading := 0.0
 var render_rear_heading := 0.0
+var ground_fn := Callable()    # высота основания (рельеф); пусто - ровная площадка
+var outside_fn := Callable()   # вне разрешённой зоны
+var grade := 0.0               # уклон по ходу: > 0 подъём
 
 
 func _init(vehicle_id := "loader") -> void:
@@ -117,14 +120,37 @@ func rear_pos() -> Vector2:
 
 func center() -> Vector3:
 	var h := hinge()
-	return Vector3(h.x, 0.0, h.y)
+	return Vector3(h.x, _base_height(h), h.y)
+
+
+func _base_height(p: Vector2) -> float:
+	return float(ground_fn.call(p.x, p.y)) if ground_fn.is_valid() else 0.0
+
+
+## Наклон всей машины по рельефу вокруг точки под шарниром.
+func _terrain_transform() -> Transform3D:
+	var h := hinge()
+	var lf: float = spec["lf"]
+	var lr: float = spec["lr"]
+	var track: float = spec["track"]
+	var f := fwd(heading)
+	var right := Vector2(-f.y, f.x)
+	var ahead := _base_height(h + f * lf)
+	var behind := _base_height(h - fwd(rear_heading()) * lr)
+	grade = (ahead - behind) / (lf + lr)
+	var side := (_base_height(h + right * track) - _base_height(h - right * track)) / (2.0 * track)
+	var normal := Vector3(-f.x * grade - right.x * side, 1.0, -f.y * grade - right.y * side).normalized()
+	var basis := Basis(Quaternion(Vector3.UP, normal))
+	var y := lerpf(behind, ahead, lr / (lf + lr))
+	return Transform3D(basis, Vector3(h.x, y, h.y) - basis * Vector3(h.x, 0, h.y))
 
 
 func blade_pose() -> SnowSim.Blade:
 	## Поза кромки из фактической трансформации видимого инструмента.
 	if _rendered:
 		_apply_pose()
-	var t := model.edge_marker.global_transform if model.is_inside_tree() else _chain(model.edge_marker)
+	# Без учёта наклона рельефа: высота кромки нужна относительно основания под снегом
+	var t := _chain(model.edge_marker)
 	var f := -t.basis.z
 	return SnowSim.Blade.new(t.origin.x, t.origin.z, atan2(-f.x, -f.z), t.origin.y, spec["blade_w"], spec["blade_h"])
 
@@ -132,7 +158,7 @@ func blade_pose() -> SnowSim.Blade:
 func _chain(node: Node3D) -> Transform3D:
 	var t := node.transform
 	var p := node.get_parent() as Node3D
-	while p != null:
+	while p != null and p != self:
 		t = p.transform * t
 		p = p.get_parent() as Node3D
 	return t
@@ -176,6 +202,8 @@ func penetration() -> float:
 	for n in foot.size():
 		var c := foot[n]
 		var p := Vector2(c.x, c.y)
+		if outside_fn.is_valid() and outside_fn.call(p.x, p.y):
+			total += 0.25
 		for rect in rects:
 			var q := Vector2(clampf(p.x, rect.position.x, rect.end.x), clampf(p.y, rect.position.y, rect.end.y))
 			var d := p.distance_to(q)
@@ -327,6 +355,10 @@ func tick(dt: float, throttle: float, steering: float, snow_force: Vector2, whee
 	else:
 		brake = mass * 0.95
 	var v := speed + drive / mass * dt
+	if ground_fn.is_valid():
+		v -= G * grade / sqrt(1.0 + grade * grade) * dt
+		if throttle == 0.0:
+			brake += mass * G * absf(grade)   # стояночный тормоз держит на склоне
 	var friction := (resist + brake) / mass * dt
 	speed = move_toward(v, 0.0, friction)  # сопротивление не может разогнать в обратную сторону
 	slipping = 0.0
@@ -422,11 +454,13 @@ func _apply_pose() -> void:
 	model.steering_wheel.rotation = Vector3(0.55, 0, 0)
 	model.steering_wheel.rotate_object_local(Vector3.UP, steer * 4.0)
 	model.update_links()
+	if ground_fn.is_valid():
+		transform = _terrain_transform()
 	_rendered = false
 
 
 func _moving_nodes() -> Array:
-	var out: Array = [model.front, model.rear, model.blade_lift, model.blade_yaw]
+	var out: Array = [self, model.front, model.rear, model.blade_lift, model.blade_yaw]
 	out.append_array(model.wheel_spin)
 	return out
 
@@ -459,7 +493,7 @@ func render_pose(fraction: float) -> void:
 	for i in nodes.size():
 		(nodes[i] as Node3D).transform = (_snap_prev[i] as Transform3D).interpolate_with(_snap_curr[i], f)
 	var c := _center_prev.lerp(hinge(), f)
-	render_center = Vector3(c.x, 0, c.y)
+	render_center = Vector3(c.x, _base_height(c), c.y)
 	render_heading = lerp_angle(_heading_prev, heading, f)
 	render_rear_heading = lerp_angle(_rear_prev, rear_heading(), f)
 	model.update_links()

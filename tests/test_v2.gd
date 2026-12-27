@@ -246,6 +246,8 @@ func _test_game() -> void:
 	await process_frame
 	await process_frame
 	for index in Contracts.LIST.size():
+		if Contracts.LIST[index]["location"] == "fjord":
+			continue   # большая карта проверяется в test_fjord.gd и fjord_play.gd
 		for id: String in Specs.ORDER:
 			main.vehicle_id = id
 			main.start_contract(index)

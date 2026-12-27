@@ -15,6 +15,7 @@ var high_height := 17.0
 var look_yaw := 0.0
 var look_pitch := -0.2
 var sensitivity := 1.0
+var ground_fn := Callable()  # не даёт камере уйти под рельеф
 var screen_shift := 0.0   # м: в меню и гараже машина уходит правее панели
 var _follow_yaw := 0.0
 var _focus := Vector3.ZERO
@@ -98,6 +99,8 @@ func update(dt: float) -> void:
 			var flat := cos(orbit_pitch) * distance
 			pos = look + Vector3(sin(yaw) * flat, sin(orbit_pitch) * distance, cos(yaw) * flat)
 			pos = _avoid(look, pos)
+		if ground_fn.is_valid():
+			pos.y = maxf(pos.y, float(ground_fn.call(pos.x, pos.z)) + 1.3)
 		goal = Transform3D(Basis.looking_at(look - pos, Vector3.UP), pos)
 		if _blend >= 1.0 and dt < 0.5:
 			var smooth := 1.0 - exp(-dt * 14.0)
@@ -122,5 +125,6 @@ func _avoid(from: Vector3, to: Vector3) -> Vector3:
 	var out := from.lerp(to, clampf(best - 0.02, 0.2, 1.0))
 	if best < 0.6:
 		out.y += (0.6 - best) * 5.0  # приподняться над препятствием
-	out.y = maxf(out.y, 0.9)
+	if not ground_fn.is_valid():
+		out.y = maxf(out.y, 0.9)
 	return out

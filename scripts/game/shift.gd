@@ -21,7 +21,7 @@ const ROUTE_START := Vector2(-0.5, 9.5)   # северный край въезд
 var contract_index := 0
 var contract: Dictionary
 var sim: SnowSim
-var view: SnowView
+var view: Node3D    # snow_view или тайлы большой карты
 var level: Level
 var loader: Loader
 var effects: Effects
@@ -235,6 +235,10 @@ func tick(dt: float, throttle: float, steering: float, blade_turn: float, blade_
 		stopped_in_return += dt
 	else:
 		stopped_in_return = 0.0
+
+
+func in_return() -> bool:
+	return Contracts.RETURN_ZONE.has_point(loader.hinge())
 
 
 func _run_rotor(dt: float, blade: SnowSim.Blade) -> void:

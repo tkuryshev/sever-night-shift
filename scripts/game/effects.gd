@@ -105,7 +105,7 @@ func update(_dt: float, sim: SnowSim, loader: Loader) -> void:
 	plume.emitting = loader.rotor_load > 0.02
 	if plume.emitting:
 		# Баллистика: за 1 с струя долетает ровно туда, куда модель кладёт снег
-		var from := loader.model.chute.global_position + Vector3(0, 0.85, 0)
+		var from := loader.model.chute.global_position + Vector3(0, 0.85, 0) - position
 		var aim := Vector2(blade.x, blade.z) + Loader.fwd(loader.heading + loader.chute_angle) * loader.chute_range
 		var velocity := Vector3(aim.x - from.x, 4.9 - from.y, aim.y - from.z)
 		plume.position = from

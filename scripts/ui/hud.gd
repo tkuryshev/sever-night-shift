@@ -4,6 +4,7 @@ extends Control
 const UI = preload("res://scripts/ui/ui_kit.gd")
 const Shift = preload("res://scripts/game/shift.gd")
 const Bench = preload("res://scripts/sim/bench.gd")
+const Minimap = preload("res://scripts/fjord/minimap.gd")
 
 var _objective: Label
 var _progress: ProgressBar
@@ -20,6 +21,7 @@ var _diag: Label
 var _message_time := 0.0
 var _diag_timer := 0.0
 var diagnostics := false
+var minimap: Minimap
 
 
 func _ready() -> void:
@@ -48,12 +50,21 @@ func _ready() -> void:
 	var help := UI.panel(self, Control.PRESET_BOTTOM_RIGHT)
 	_help = help.get_parent()
 	help.add_child(UI.label("УПРАВЛЕНИЕ  (H - скрыть)", 17, UI.AMBER))
-	help.add_child(UI.label("W / S  ход, тормоз, задний\nA / D  руль     Q / E  угол отвала\nПробел  отвал вверх / вниз\nZ / X  высота точно\nC камера · мышь с кнопкой - обзор\nF фары · B маяк · V зоны\nR вытащить технику · Esc пауза\nF3 диагностика · F4 активный снег\nF9 записать рывок в файл\nРотор: Q/E жёлоб, T/G дальность", 20))
+	help.add_child(UI.label("W / S  ход, тормоз, задний\nA / D  руль     Q / E  угол отвала\nПробел  отвал вверх / вниз\nZ / X  высота точно\nC камера · мышь с кнопкой - обзор\nF фары · B маяк · V зоны\nR вытащить технику · Esc пауза\nF3 диагностика · F4 активный снег\nF9 записать рывок в файл\nM вся карта (Нордвик)\nРотор: Q/E жёлоб, T/G дальность", 20))
 	var diag := UI.panel(self, Control.PRESET_TOP_RIGHT)
 	_diag_panel = diag.get_parent()
 	_diag = UI.label("", 19)
 	diag.add_child(_diag)
 	_diag_panel.visible = false
+	minimap = Minimap.new()
+	add_child(minimap)
+	minimap.anchor_left = 1.0
+	minimap.anchor_right = 1.0
+	minimap.offset_left = -364.0
+	minimap.offset_right = -24.0
+	minimap.offset_top = 24.0
+	minimap.offset_bottom = 324.0
+	minimap.visible = false
 	_message = UI.label("", 30, UI.AMBER)
 	_message.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
 	_message.position.y = 200
@@ -100,6 +111,10 @@ func update(shift: Shift, dt: float) -> void:
 	_message.visible = _message_time > 0.0
 	var l := shift.loader
 	_objective.text = shift.objective()
+	minimap.visible = shift.has_method("dirty_spots")
+	_diag_panel.position.y = 350.0 if minimap.visible else 24.0
+	if minimap.visible:
+		minimap.refresh(shift, dt)
 	var p := shift.progress()
 	_progress.value = p
 	var minutes := int(shift.elapsed) / 60

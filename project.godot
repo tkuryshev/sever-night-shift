@@ -5,12 +5,12 @@ config_version=5
 
 config/name="Север — ночная смена"
 config/description="Симулятор ночной расчистки снега на автопарке спецтехники"
-config/version="2.0"
+config/version="3.0"
 run/main_scene="res://scenes/main.tscn"
 config/features=PackedStringArray("4.7", "GL Compatibility")
 config/icon="res://icon.svg"
 config/use_custom_user_dir=true
-config/custom_user_dir_name="SeverShift"
+config/custom_user_dir_name="SeverNordvik"
 
 [display]
 

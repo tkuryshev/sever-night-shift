@@ -8,10 +8,15 @@ const Loader = preload("res://scripts/vehicle/loader.gd")
 const Effects = preload("res://scripts/game/effects.gd")
 const CameraRig = preload("res://scripts/game/camera_rig.gd")
 const Contracts = preload("res://scripts/game/contracts.gd")
+const Routes = preload("res://scripts/sim/routes.gd")
+const Specs = preload("res://scripts/vehicle/specs.gd")
 
 const CELL := 0.125
 const CLEAN_KG_M2 := 10.5     # не более ~5 см рыхлого снега
 const FINISH_PROGRESS := 0.88
+const ROUTE_PENALTY := 0.15   # доля оплаты за каждый закрытый маршрут
+const STAKE_FINE := 300
+const ROUTE_START := Vector2(-0.5, 9.5)   # северный край въезда
 
 var contract_index := 0
 var contract: Dictionary
@@ -21,6 +26,12 @@ var level: Level
 var loader: Loader
 var effects: Effects
 var rig: CameraRig
+var vehicle := "loader"
+var routes: Routes
+var route_open: Array[bool] = []
+var keep_initial: Array[float] = []
+var keep_added: Array[float] = []
+var _route_timer := 0.0
 
 var elapsed := 0.0
 var snow_ms := PackedFloat64Array()
@@ -37,7 +48,7 @@ var initial_zone_mass := 0.0
 var stopped_in_return := 0.0
 
 
-func setup(index: int, shadows := true) -> void:
+func setup(index: int, shadows := true, vehicle_id := "loader") -> void:
 	contract_index = index
 	contract = Contracts.LIST[index]
 	level = Level.new()
@@ -53,11 +64,15 @@ func setup(index: int, shadows := true) -> void:
 	view = SnowView.new()
 	add_child(view)
 	view.setup(sim, true, shadows)
-	loader = Loader.new()
-	loader.rects = level.rects
-	loader.circles = level.circles
-	add_child(loader)
-	loader.place(Contracts.START_POS, Contracts.START_HEADING)
+	set_vehicle(vehicle_id)
+	routes = Routes.new()
+	routes.setup(sim, level.rects)
+	update_routes(true)
+	keep_initial.clear()
+	for k: Array in contract["keep"]:
+		keep_initial.append(_rect_mass(k[1]))
+	keep_added.resize(keep_initial.size())
+	keep_added.fill(0.0)
 	effects = Effects.new()
 	add_child(effects)
 	effects.setup(contract["snowfall"])
@@ -65,8 +80,55 @@ func setup(index: int, shadows := true) -> void:
 	rig.view_boxes = level.view_boxes
 	add_child(rig)
 	rig.follow(loader)
+	level.set_stakes(loader.stakes_down)
 	_previous_blade = loader.blade_pose()
 	_init_progress()
+
+
+func set_vehicle(vehicle_id: String) -> void:
+	if loader != null:
+		remove_child(loader)
+		loader.queue_free()
+	loader = Loader.new(vehicle_id)
+	vehicle = loader.id
+	loader.rects = level.rects
+	loader.circles = level.circles
+	loader.curbs = contract["curbs"]
+	loader.stakes = contract["stakes"]
+	loader.sim = sim
+	add_child(loader)
+	loader.place(Contracts.START_POS, Contracts.START_HEADING)
+	_previous_blade = loader.blade_pose()
+	if rig != null:
+		rig.follow(loader)
+
+
+func update_routes(full := false) -> void:
+	if full:
+		routes.scan(routes.cx * routes.cz)
+	routes.solve(ROUTE_START)
+	_read_routes()
+
+
+func _read_routes() -> void:
+	route_open.clear()
+	for r: Array in contract["routes"]:
+		route_open.append(routes.is_open(r[1]))
+
+
+func _rect_mass(r: Rect2) -> float:
+	var total := 0.0
+	var i0 := clampi(int((r.position.x - sim.origin_x) / CELL), 0, sim.nx)
+	var i1 := clampi(int((r.end.x - sim.origin_x) / CELL), 0, sim.nx)
+	for j in range(clampi(int((r.position.y - sim.origin_z) / CELL), 0, sim.nz), clampi(int((r.end.y - sim.origin_z) / CELL), 0, sim.nz)):
+		for i in range(i0, i1):
+			total += sim.m[j * sim.nx + i]
+	return total
+
+
+func keep_penalty_fraction(index: int) -> float:
+	# 0 пока добавлено меньше 120 кг; 25 % оплаты при 900 кг и более
+	return clampf((keep_added[index] - 120.0) / 780.0, 0.0, 1.0) * 0.25
 
 
 func _fill_snow() -> void:
@@ -131,39 +193,63 @@ func progress() -> float:
 func tick(dt: float, throttle: float, steering: float, blade_turn: float, blade_fine: float) -> void:
 	elapsed += dt
 	if blade_turn != 0.0:
-		loader.blade_angle_target = clampf(loader.blade_angle_target + blade_turn * deg_to_rad(24.0) * dt,
-			-Loader.MAX_BLADE_ANGLE, Loader.MAX_BLADE_ANGLE)
+		if loader.is_rotor():
+			loader.chute_angle = clampf(loader.chute_angle + blade_turn * deg_to_rad(60.0) * dt, -deg_to_rad(150.0), deg_to_rad(150.0))
+		else:
+			loader.blade_angle_target = clampf(loader.blade_angle_target + blade_turn * deg_to_rad(24.0) * dt,
+				-loader.max_blade_angle(), loader.max_blade_angle())
 	if blade_fine != 0.0:
 		loader.blade_target = clampf(loader.blade_target + blade_fine * 0.16 * dt, 0.0, 0.62)
-	# Глубокий снег под передними колёсами
 	var wheels := loader.wheel_positions()
-	var drag := 0.0
-	var dir := Loader.fwd(loader.heading) * signf(loader.speed)
-	for i in 4:
-		var ahead := wheels[i] + dir * 0.7
-		drag += maxf(0.0, sim.sample_height(ahead.x, ahead.y) - 0.3) * 14000.0
-	loader.tick(dt, throttle, steering, sim.force_on_blade(), drag)
+	loader.tick(dt, throttle, steering, sim.force_on_blade(), 0.0)
 	var blade := loader.blade_pose()
 	if _previous_blade == null:
 		_previous_blade = blade
 	var t0 := Time.get_ticks_usec()
+	_run_rotor(dt, blade)
 	sim.step(dt, _previous_blade, blade)
 	var now := loader.wheel_positions()
+	var tire: float = loader.spec["tire_w"]
 	for i in 4:
 		var travel := now[i].distance_to(wheels[i])
 		var yaw := loader.heading if i < 2 else loader.rear_heading()
-		sim.compact_patch(now[i].x, now[i].y, yaw, 0.27, 0.3, travel)
+		sim.compact_patch(now[i].x, now[i].y, yaw, tire, tire + 0.04, travel)
 	last_snow_ms = (Time.get_ticks_usec() - t0) / 1000.0
 	snow_ms.append(last_snow_ms)
 	if snow_ms.size() > 600:
 		snow_ms = snow_ms.slice(snow_ms.size() - 600)
 	_previous_blade = blade
+	# Проезжесть пересчитывается порциями: полный круг примерно раз в секунду
+	routes.scan(96)
+	if routes.busy and routes.step(640):
+		_read_routes()
+	_route_timer += dt
+	if _route_timer >= 1.0:
+		_route_timer = 0.0
+		routes.begin(ROUTE_START)
+		for i in keep_added.size():
+			keep_added[i] = maxf(0.0, _rect_mass(contract["keep"][i][1]) - keep_initial[i])
 	scan(1600)
 	var in_zone := Contracts.RETURN_ZONE.has_point(loader.hinge())
 	if in_zone and absf(loader.speed) < 0.08 and progress() >= FINISH_PROGRESS:
 		stopped_in_return += dt
 	else:
 		stopped_in_return = 0.0
+
+
+func _run_rotor(dt: float, blade: SnowSim.Blade) -> void:
+	loader.rotor_load = 0.0
+	if not loader.is_rotor() or loader.blade_height > 0.3:
+		return
+	var rate: float = loader.spec["rate"]
+	var from := Vector2(blade.x, blade.z)
+	var taken := sim.intake(blade, rate * dt, chute_target(), from)
+	loader.rotor_load = clampf(taken / (rate * dt), 0.0, 1.0)
+
+
+func chute_target() -> Vector2:
+	var blade := loader.blade_pose()
+	return Vector2(blade.x, blade.z) + Loader.fwd(loader.heading + loader.chute_angle) * loader.chute_range
 
 
 func update_visuals(dt: float, time: float) -> void:
@@ -185,6 +271,7 @@ func safe_return() -> bool:
 	loader.blade_height = Loader.BLADE_UP
 	loader.blade_angle = 0.0
 	loader.blade_angle_target = 0.0
+	loader.events.clear()
 	var found := false
 	for c: Array in candidates:
 		loader.place(c[0], c[1])
@@ -198,7 +285,23 @@ func safe_return() -> bool:
 	return found
 
 
+func _hint() -> String:
+	## Подсказки по ситуации вместо отдельного обучения.
+	if loader.id == "grader" and absf(loader.blade_angle) < 0.2 and loader.axle_lift(true) > 0.2:
+		return "Вал под передними колёсами: поверните отвал (Q / E)"
+	if loader.slipping > 0.1:
+		return "Буксуете: сдайте назад по колее и берите кучу частями"
+	if loader.blocked_contact:
+		return "Упор: сдайте назад. Над бордюром поднимайте отвал"
+	if loader.is_rotor() and elapsed < 60.0:
+		return "Ротор: опустите (Пробел), жёлоб Q/E, дальность T/G"
+	return ""
+
+
 func objective() -> String:
+	var hint := _hint()
+	if hint != "":
+		return hint
 	if progress() >= FINISH_PROGRESS:
 		if Contracts.RETURN_ZONE.has_point(loader.hinge()):
 			return "Остановитесь, чтобы сдать смену"
@@ -232,24 +335,49 @@ func zone_progress(r: Rect2) -> float:
 
 func report() -> Dictionary:
 	scan(zone_cells.size())
+	update_routes(true)
 	var p := progress()
 	var quality := clampf((p - 0.80) / 0.17, 0.0, 1.0)
 	var bonus := 2500 if elapsed < float(contract["par"]) else 0
-	var pay := int(round(float(contract["pay"]) * (0.55 + 0.45 * quality) / 100.0)) * 100 + bonus
+	var base := float(contract["pay"]) * (0.55 + 0.45 * quality)
+	var routes_info: Array = []
+	var penalty := 0.0
+	for i in contract["routes"].size():
+		routes_info.append([contract["routes"][i][0], route_open[i]])
+		if not route_open[i]:
+			penalty += base * ROUTE_PENALTY
+	var keep_info: Array = []
+	for i in keep_added.size():
+		keep_added[i] = maxf(0.0, _rect_mass(contract["keep"][i][1]) - keep_initial[i])
+		penalty += float(contract["pay"]) * keep_penalty_fraction(i)
+		keep_info.append([contract["keep"][i][0], keep_added[i]])
+	var broken := loader.stakes_down.size()
+	penalty += broken * STAKE_FINE
+	penalty = roundf(penalty / 100.0) * 100.0
+	var pay := maxi(0, int(round(base / 100.0)) * 100 + bonus - int(penalty))
 	return {"area": clean_count * sim.area, "area_total": zone_cells.size() * sim.area,
 		"moved_kg": maxf(0.0, initial_zone_mass - zone_mass), "pushed_kg": sim.swept_total,
-		"time": elapsed, "progress": p, "pay": pay, "bonus": bonus, "drift": sim.drift_percent()}
+		"time": elapsed, "progress": p, "pay": pay, "bonus": bonus, "drift": sim.drift_percent(),
+		"routes": routes_info, "keep": keep_info, "stakes": broken, "penalty": int(penalty)}
 
 
 func save_state() -> Dictionary:
-	return {"version": 1, "contract": contract_index, "elapsed": elapsed, "sim": sim.get_state(), "loader": loader.get_state()}
+	return {"version": 1, "contract": contract_index, "elapsed": elapsed, "sim": sim.get_state(), "loader": loader.get_state(),
+		"keep_initial": keep_initial.duplicate()}
 
 
 func load_state(state: Dictionary) -> bool:
 	if not sim.set_state(state["sim"]):
 		return false
 	elapsed = state["elapsed"]
+	var wanted: String = state["loader"].get("vehicle", "loader")
+	if wanted != loader.id:
+		set_vehicle(wanted)
 	loader.set_state(state["loader"])
+	if state.has("keep_initial"):
+		keep_initial.assign(state["keep_initial"])
+	level.set_stakes(loader.stakes_down)
+	update_routes(true)
 	_previous_blade = loader.blade_pose()
 	_init_progress()
 	view.refresh(true)

@@ -95,9 +95,14 @@ func _test_second_pass() -> void:
 func _test_stop_and_reverse() -> void:
 	var sim := Bench.make_sim()
 	_drive(sim, 0, 4, 0, 0, 0.0, 2.0)
-	_settle(sim)
+	# v2: отвал остаётся в модели во время паузы, как в игре. Без него вал осыпается на место отвала,
+	# и вернувшийся отвал законно толкает этот снег тыльной стороной. Условия и пороги прежние.
+	var parked := SnowSim.Blade.new(0.0, 0.0, 0.0, 0.02)
+	for i in 120:
+		sim.step(1.0 / 60.0, parked, parked)
 	var frozen := sim.h.duplicate()
-	_settle(sim, 180)
+	for i in 180:
+		sim.step(1.0 / 60.0, parked, parked)
 	var moved := 0.0
 	for i in frozen.size():
 		moved = maxf(moved, absf(sim.h[i] - frozen[i]))

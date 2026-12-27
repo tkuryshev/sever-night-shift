@@ -51,6 +51,7 @@ $null = Invoke-Tool $Godot @('--headless', '--path', $Root, '--import') 'Имп�
 if (-not $SkipTests) {
     $null = Invoke-Tool $Godot @('--headless', '--path', $Root, '-s', 'res://tests/run_tests.gd') 'Тесты модели снега'
     $null = Invoke-Tool $Godot @('--headless', '--path', $Root, '-s', 'res://tests/smoke_game.gd') 'Сквозной тест игры'
+    $null = Invoke-Tool $Godot @('--headless', '--path', $Root, '-s', 'res://tests/test_v2.gd') 'Проверки версии 2'
 }
 
 $Dist = Join-Path $Root 'dist'

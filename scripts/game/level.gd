@@ -6,6 +6,7 @@ const Kit = preload("res://scripts/core/mesh_kit.gd")
 const Mats = preload("res://scripts/core/materials.gd")
 const Contracts = preload("res://scripts/game/contracts.gd")
 const AsphaltShader = preload("res://shaders/asphalt.gdshader")
+const SkyShader = preload("res://shaders/sky.gdshader")
 
 var rects: Array[Rect2] = []       # препятствия XZ (стены, машины, бордюры)
 var circles: Array[Vector3] = []   # столбы и деревья (x, z, r)
@@ -15,6 +16,7 @@ var sun: DirectionalLight3D
 var environment: Environment
 var shadow_lights: Array[Light3D] = []
 var zone_lines: Node3D
+var stake_nodes: Array[Node3D] = []
 var _rng := RandomNumberGenerator.new()
 var _noise := FastNoiseLite.new()
 
@@ -23,16 +25,237 @@ func build(contract: Dictionary) -> void:
 	_rng.seed = contract["seed"]
 	_noise.seed = contract["seed"]
 	_noise.frequency = 0.045
-	_lighting(contract["light"] == "night")
+	var night: bool = contract["light"] == "night"
+	_lighting(night, contract.get("aurora", 0.45 if night else 0.2))
 	_ground()
-	_workshop()
+	var location: String = contract["location"]
+	var lamps: Array[Vector2] = [Vector2(-15.5, -2.0), Vector2(-15.5, 15.0), Vector2(15.5, -11.5), Vector2(15.5, 11.0)]
+	match location:
+		"courtyard":
+			_courtyard()
+			lamps = [Vector2(-2.2, -15.9), Vector2(15.4, 17.0), Vector2(-15.4, 17.0), Vector2(14.8, 1.5)]
+		"road":
+			_road()
+			lamps = [Vector2(-8.5, -10.0), Vector2(8.0, 0.0), Vector2(-8.5, 9.0), Vector2(14.0, 15.0)]
+		_:
+			_workshop()
 	for car: Array in contract["cars"]:
 		_car(Vector2(car[0], car[1]), deg_to_rad(car[2]), car[3])
 	_boundary()
-	_streetlights(contract["light"] == "night")
-	_yard_props()
+	_streetlights(night, lamps)
+	if location == "workshop":
+		_yard_props()
+	_curbs(contract["curbs"])
+	_stakes(contract["stakes"])
 	_forest()
 	_zones(contract)
+
+
+func _apartments(rect: Rect2, height: float, facing: Vector3, title: String) -> void:
+	## Панельный дом: окна на фасаде, смотрящем во двор (facing: +Z или +X).
+	_block(rect, height)
+	var k := Kit.new()
+	var wall := Mats.worn("panel", Color(0.27, 0.27, 0.3), 0.85, 0.05, 0.2)
+	var joint := Mats.paint_dark()
+	var warm := Mats.glow("flat_warm", Color(1.0, 0.66, 0.3), 1.4)
+	var cold := Mats.glow("flat_cold", Color(0.55, 0.7, 1.0), 0.8)
+	var dark := Mats.std("flat_dark", Color(0.03, 0.045, 0.07), 0.25)
+	var c := rect.get_center()
+	k.bx(wall, Vector3(c.x, height * 0.5, c.y), Vector3(rect.size.x, height, rect.size.y), 0.05)
+	k.bx(Mats.snow(), Vector3(c.x, height + 0.1, c.y), Vector3(rect.size.x + 0.15, 0.22, rect.size.y + 0.15), 0.1)
+	var along_x := facing.z != 0.0
+	var length := rect.size.x if along_x else rect.size.y
+	var base := Vector3(rect.position.x, 0, rect.end.y) if along_x else Vector3(rect.end.x, 0, rect.position.y)
+	var axis := Vector3(1, 0, 0) if along_x else Vector3(0, 0, 1)
+	var flat := func(w: float, h: float) -> Vector3:
+		return Vector3(w, h, 0.05) if along_x else Vector3(0.05, h, w)
+	var floors := int((height - 0.4) / 2.6)
+	var columns := int(length / 1.7)
+	for row in floors:
+		k.bx(joint, base + axis * length * 0.5 + facing * 0.01 + Vector3(0, 0.35 + row * 2.6, 0), flat.call(length, 0.05))
+		for col in columns:
+			var at := base + axis * (0.85 + col * 1.7) + Vector3(0, 1.75 + row * 2.6, 0)
+			var roll := _rng.randf()
+			var mat: Material = warm if roll < 0.3 else (cold if roll < 0.36 else dark)
+			k.bx(joint, at + facing * 0.02, flat.call(1.05, 1.25))
+			k.bx(mat, at + facing * 0.05, flat.call(0.92, 1.12))
+			k.bx(joint, at + facing * 0.08, flat.call(0.05, 1.12))
+			k.bx(Mats.snow(), at + facing * 0.11 + Vector3(0, -0.66, 0), flat.call(1.1, 0.07))
+	k.instance(self)
+	if title != "":
+		var count := 3
+		for n in count:
+			var at := base + axis * length * (n + 0.5) / count + facing * 0.12
+			var door := Kit.new()
+			door.bx(joint, at + Vector3(0, 1.1, 0), flat.call(1.3, 2.2))
+			door.bx(warm, at + facing * 0.04 + Vector3(0, 1.55, 0), flat.call(0.5, 0.45))
+			door.bx(Mats.paint_dark(), at + facing * 0.35 + Vector3(0, 2.45, 0), Vector3(1.9, 0.12, 0.75) if along_x else Vector3(0.75, 0.12, 1.9), 0.03)
+			door.bx(Mats.snow(), at + facing * 0.35 + Vector3(0, 2.56, 0), Vector3(1.8, 0.1, 0.65) if along_x else Vector3(0.65, 0.1, 1.8), 0.04)
+			door.instance(self)
+			_label("%s %d" % [title, n + 1], at + facing * 0.76 + Vector3(0, 2.8, 0), 52, Color(0.55, 0.85, 1.0), 0.0 if along_x else PI * 0.5)
+			if n != 1:
+				_omni(at + facing * 0.7 + Vector3(0, 2.2, 0), Color(1.0, 0.66, 0.34), 1.6, 5.5)
+
+
+func _label(text: String, at: Vector3, size: int, color: Color, yaw := 0.0) -> void:
+	var l := Label3D.new()
+	l.text = text
+	l.font_size = size
+	l.pixel_size = 0.0055
+	l.modulate = color
+	l.position = at
+	l.rotation.y = yaw
+	add_child(l)
+
+
+func _omni(at: Vector3, color: Color, energy: float, reach: float) -> void:
+	var lamp := OmniLight3D.new()
+	lamp.position = at
+	lamp.light_color = color
+	lamp.light_energy = energy
+	lamp.omni_range = reach
+	add_child(lamp)
+
+
+func _courtyard() -> void:
+	_apartments(Rect2(-16.0, -20.0, 32.0, 3.2), 11.0, Vector3(0, 0, 1), "Подъезд")
+	_apartments(Rect2(-16.0, -16.8, 2.4, 23.0), 8.4, Vector3(1, 0, 0), "")
+	var k := Kit.new()
+	var steel := Mats.worn("play", Color(0.75, 0.1, 0.08), 0.5, 0.3, 0.5)
+	var yellow := Mats.paint()
+	var wood := Mats.worn("wood", Color(0.3, 0.2, 0.11), 0.9, 0.0, 1.0)
+	# Детская площадка: качели, горка, грибок
+	for x: float in [-9.3, -7.2]:
+		for dz: float in [-0.6, 0.6]:
+			k.rod(steel, Vector3(x, 0, -3.8 + dz), Vector3(x, 2.1, -3.8), 0.055)
+		circles.append(Vector3(x, -3.8, 0.4))
+	k.rod(steel, Vector3(-9.3, 2.1, -3.8), Vector3(-7.2, 2.1, -3.8), 0.055)
+	for x: float in [-8.7, -7.8]:
+		for dx: float in [-0.2, 0.2]:
+			k.rod(Mats.chrome(), Vector3(x + dx, 2.1, -3.8), Vector3(x + dx, 0.65, -3.8), 0.012, 5)
+		k.bx(wood, Vector3(x, 0.62, -3.8), Vector3(0.5, 0.06, 0.22), 0.02)
+	k.bx(yellow, Vector3(-6.0, 0.75, -1.3), Vector3(0.6, 0.06, 2.0), 0.02, Vector3(-0.55, 0, 0))
+	k.bx(steel, Vector3(-6.0, 1.3, -2.35), Vector3(0.75, 0.1, 0.7), 0.03)
+	for dx: float in [-0.32, 0.32]:
+		k.rod(steel, Vector3(-6.0 + dx, 0, -2.65), Vector3(-6.0 + dx, 1.3, -2.65), 0.04)
+	k.rod(wood, Vector3(-8.6, 0, -0.6), Vector3(-8.6, 1.8, -0.6), 0.09)
+	k.cylinder(steel, Transform3D(Basis.IDENTITY, Vector3(-8.6, 2.0, -0.6)), 0.95, 0.45, 16, 0.05)
+	k.cylinder(Mats.snow(), Transform3D(Basis.IDENTITY, Vector3(-8.6, 2.2, -0.6)), 0.55, 0.2, 16, 0.02)
+	circles.append(Vector3(-8.6, -0.6, 0.12))
+	_block(Rect2(-6.4, -2.7, 0.8, 0.8), 1.4)
+	# Гаражи на востоке
+	var gwall := Mats.worn("garage", Color(0.2, 0.16, 0.14), 0.8, 0.3, 0.4)
+	_block(Rect2(13.2, 4.0, 2.8, 11.0), 2.8)
+	k.bx(gwall, Vector3(14.6, 1.35, 9.5), Vector3(2.8, 2.7, 11.0), 0.05)
+	k.bx(Mats.snow(), Vector3(14.6, 2.82, 9.5), Vector3(3.0, 0.22, 11.15), 0.1)
+	for i in 3:
+		var z := 5.9 + i * 3.6
+		k.bx(Mats.worn("gate%d" % i, [Color(0.1, 0.24, 0.2), Color(0.28, 0.1, 0.08), Color(0.12, 0.16, 0.28)][i], 0.6, 0.4, 0.8), Vector3(13.17, 1.1, z), Vector3(0.08, 2.2, 2.9), 0.02)
+		for j in 10:
+			k.bx(Mats.paint_dark(), Vector3(13.12, 1.1, z - 1.3 + j * 0.29), Vector3(0.02, 2.1, 0.04))
+		_label(str(i + 11), Vector3(13.1, 2.45, z), 60, Color(1.0, 0.8, 0.4), -PI * 0.5)
+	# Мусорные баки
+	for i in 3:
+		var x := -12.0 + i * 1.25
+		k.bx(Mats.worn("bin", Color(0.08, 0.25, 0.14), 0.6, 0.4, 1.0), Vector3(x, 0.62, 12.0), Vector3(1.05, 1.1, 0.85), 0.08)
+		k.bx(Mats.paint_dark(), Vector3(x, 1.22, 12.0), Vector3(1.12, 0.1, 0.92), 0.03)
+		k.bx(Mats.snow(), Vector3(x, 1.3, 12.05), Vector3(0.9, 0.08, 0.65), 0.035)
+	_block(Rect2(-12.6, 11.55, 3.6, 0.9), 1.3)
+	# Скамейки и гирлянда от фонаря к площадке
+	for z: float in [-6.0, 2.6]:
+		k.bx(wood, Vector3(-12.0, 0.45, z), Vector3(1.5, 0.08, 0.4), 0.02)
+		k.bx(wood, Vector3(-12.0, 0.8, z - 0.22), Vector3(1.5, 0.3, 0.06), 0.02)
+		_block(Rect2(-12.75, z - 0.25, 1.5, 0.45), 0.9, false)
+	for i in 24:
+		var t := i / 23.0
+		var at := Vector3(-12.4, 3.6, -6.0).lerp(Vector3(-4.0, 4.3, -9.2), t) - Vector3(0, sin(t * PI) * 0.7, 0)
+		k.bx(Mats.glow("garland%d" % (i % 3), [Color(1.0, 0.25, 0.2), Color(1.0, 0.75, 0.2), Color(0.2, 0.8, 1.0)][i % 3], 2.5), at, Vector3(0.09, 0.12, 0.09), 0.03)
+	k.instance(self)
+	_label("ГАРАЖИ", Vector3(13.05, 3.2, 9.5), 80, Color(1.0, 0.7, 0.25), -PI * 0.5)
+	_omni(Vector3(12.3, 2.7, 9.5), Color(1.0, 0.6, 0.3), 1.4, 6.0)
+	_omni(Vector3(-8.0, 3.0, -2.5), Color(0.6, 0.75, 1.0), 1.0, 7.0)
+
+
+func _road() -> void:
+	var k := Kit.new()
+	var brick := Mats.worn("brick", Color(0.3, 0.11, 0.07), 0.9, 0.05, 0.3)
+	var warm := Mats.glow("boiler_window", Color(1.0, 0.5, 0.16), 1.8)
+	var dark := Mats.paint_dark()
+	# Котельная
+	_block(Rect2(-9.0, -20.0, 18.0, 4.2), 5.0)
+	k.bx(brick, Vector3(0, 2.4, -17.9), Vector3(18.0, 4.8, 4.2), 0.06)
+	k.bx(Mats.snow(), Vector3(0, 4.95, -17.9), Vector3(18.3, 0.3, 4.4), 0.14)
+	for x: float in [-7.0, -5.0, -3.0, 3.0, 5.0, 7.0]:
+		k.bx(dark, Vector3(x, 2.6, -15.78), Vector3(1.3, 1.8, 0.06))
+		k.bx(warm, Vector3(x, 2.6, -15.74), Vector3(1.1, 1.6, 0.04))
+		k.bx(dark, Vector3(x, 2.6, -15.71), Vector3(0.06, 1.6, 0.03))
+	k.bx(dark, Vector3(0, 1.5, -15.76), Vector3(2.8, 3.0, 0.1), 0.03)
+	# Труба с красными огнями
+	k.cylinder(brick, Transform3D(Basis.IDENTITY, Vector3(6.5, 9.5, -18.5)), 0.8, 10.0, 18, 0.55)
+	for y: float in [9.0, 14.2]:
+		k.cylinder(Mats.glow("warn_red", Color(1.0, 0.08, 0.04), 2.5), Transform3D(Basis.IDENTITY, Vector3(6.5, y, -18.5)), 0.72, 0.16, 18)
+	# Теплотрасса на опорах вдоль западного края
+	for z: float in [-12.0, -6.0, 0.0, 6.0, 12.0]:
+		k.bx(dark, Vector3(-15.0, 0.9, z), Vector3(0.3, 1.8, 0.3), 0.04)
+		circles.append(Vector3(-15.0, z, 0.25))
+		snow_rects.append(Rect2(-15.2, z - 0.2, 0.4, 0.4))
+	k.tube(Mats.worn("pipe", Color(0.55, 0.57, 0.6), 0.4, 0.7, 0.6), [Vector3(-15.0, 1.95, -18.0), Vector3(-15.0, 1.95, 15.0)], 0.32, 12)
+	# Насосная
+	_block(Rect2(12.4, -6.0, 3.0, 4.6), 3.0)
+	k.bx(Mats.worn("pump", Color(0.14, 0.24, 0.3), 0.75, 0.3, 0.4), Vector3(13.9, 1.4, -3.7), Vector3(3.0, 2.8, 4.6), 0.05)
+	k.bx(Mats.snow(), Vector3(13.9, 2.92, -3.7), Vector3(3.2, 0.22, 4.75), 0.1)
+	k.bx(dark, Vector3(12.36, 1.05, -3.7), Vector3(0.06, 2.1, 1.1), 0.02)
+	k.bx(warm, Vector3(12.34, 1.9, -5.2), Vector3(0.05, 0.6, 0.7))
+	# Остановка
+	for dz: float in [-1.2, 1.2]:
+		k.rod(dark, Vector3(14.4, 0, 10.0 + dz), Vector3(14.4, 2.3, 10.0 + dz), 0.05)
+		circles.append(Vector3(14.4, 10.0 + dz, 0.12))
+	k.bx(Mats.glass("stop_glass", Color(0.2, 0.35, 0.45, 0.35)), Vector3(14.5, 1.2, 10.0), Vector3(0.04, 1.7, 2.4))
+	k.bx(dark, Vector3(14.0, 2.35, 10.0), Vector3(1.5, 0.1, 2.9), 0.03)
+	k.bx(Mats.snow(), Vector3(14.0, 2.46, 10.0), Vector3(1.4, 0.12, 2.8), 0.05)
+	k.instance(self)
+	_label("КОТЕЛЬНАЯ № 2", Vector3(0, 3.6, -15.68), 90, Color(1.0, 0.72, 0.28))
+	_label("НАСОСНАЯ", Vector3(12.3, 2.5, -3.7), 60, Color(0.6, 0.85, 1.0), -PI * 0.5)
+	_omni(Vector3(0, 3.6, -14.4), Color(1.0, 0.62, 0.3), 2.2, 9.0)
+	_omni(Vector3(13.4, 2.0, 10.0), Color(0.7, 0.85, 1.0), 1.2, 5.0)
+	_omni(Vector3(11.6, 2.4, -3.7), Color(1.0, 0.7, 0.4), 1.2, 5.0)
+
+
+func _curbs(curbs: Array) -> void:
+	var k := Kit.new()
+	var concrete := Mats.worn("concrete", Color(0.36, 0.37, 0.38), 0.92, 0.0, 0.5)
+	for c: Array in curbs:
+		var r: Rect2 = c[0]
+		var h: float = c[1]
+		var along_x := r.size.x >= r.size.y
+		var length := r.size.x if along_x else r.size.y
+		var count := int(ceil(length / 0.8))
+		for i in count:
+			var t := (i + 0.5) / count * length
+			var at := Vector3(r.position.x + t, h * 0.5, r.get_center().y) if along_x else Vector3(r.get_center().x, h * 0.5, r.position.y + t)
+			var size := Vector3(length / count - 0.02, h, r.size.y) if along_x else Vector3(r.size.x, h, length / count - 0.02)
+			k.bx(concrete if i % 2 == 0 else Mats.paint(), at, size, 0.04)
+	k.instance(self)
+
+
+func _stakes(list: Array) -> void:
+	stake_nodes.clear()
+	var red := Mats.glow("stake_red", Color(1.0, 0.16, 0.06), 0.9)
+	var white := Mats.glow("stake_white", Color(0.9, 0.95, 1.0), 0.7)
+	for p: Vector2 in list:
+		var k := Kit.new()
+		for i in 5:
+			k.rod(red if i % 2 == 0 else white, Vector3(0, i * 0.24, 0), Vector3(0, (i + 1) * 0.24, 0), 0.028, 6)
+		var node := Node3D.new()
+		node.position = Vector3(p.x, 0, p.y)
+		add_child(node)
+		k.instance(node)
+		stake_nodes.append(node)
+
+
+func set_stakes(down: Dictionary) -> void:
+	for i in stake_nodes.size():
+		stake_nodes[i].rotation = Vector3(1.45, i * 1.7, 0) if down.has(i) else Vector3.ZERO
 
 
 func _block(rect: Rect2, height: float, snow_solid := true) -> void:
@@ -42,31 +265,33 @@ func _block(rect: Rect2, height: float, snow_solid := true) -> void:
 	view_boxes.append(AABB(Vector3(rect.position.x, 0, rect.position.y), Vector3(rect.size.x, height, rect.size.y)))
 
 
-func _lighting(night: bool) -> void:
+func _lighting(night: bool, aurora := 0.3) -> void:
 	var world := WorldEnvironment.new()
 	environment = Environment.new()
-	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.012, 0.022, 0.06) if night else Color(0.07, 0.13, 0.27)
-	sky_mat.sky_horizon_color = Color(0.06, 0.085, 0.15) if night else Color(0.34, 0.4, 0.56)
-	sky_mat.ground_horizon_color = sky_mat.sky_horizon_color
-	sky_mat.ground_bottom_color = Color(0.05, 0.07, 0.11)
-	sky_mat.sun_angle_max = 1.0
+	var horizon := Color(0.055, 0.095, 0.15) if night else Color(0.34, 0.4, 0.56)
+	var sky_mat := ShaderMaterial.new()
+	sky_mat.shader = SkyShader
+	sky_mat.set_shader_parameter("top_color", Color(0.008, 0.016, 0.048) if night else Color(0.07, 0.13, 0.27))
+	sky_mat.set_shader_parameter("horizon_color", horizon)
+	sky_mat.set_shader_parameter("aurora", aurora)
+	sky_mat.set_shader_parameter("stars", 1.0 if night else 0.45)
 	var sky := Sky.new()
 	sky.sky_material = sky_mat
+	sky.radiance_size = Sky.RADIANCE_SIZE_32
 	environment.background_mode = Environment.BG_SKY
 	environment.sky = sky
 	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	environment.ambient_light_color = Color(0.2, 0.28, 0.48) if night else Color(0.34, 0.45, 0.68)
-	environment.ambient_light_energy = 0.55 if night else 0.62
+	environment.ambient_light_energy = 0.78 if night else 0.68
 	environment.tonemap_mode = Environment.TONE_MAPPER_FILMIC
 	environment.tonemap_white = 1.3
 	environment.glow_enabled = true
 	environment.glow_intensity = 0.5
 	environment.glow_bloom = 0.05
 	environment.fog_enabled = true
-	environment.fog_light_color = sky_mat.sky_horizon_color * 0.8
+	environment.fog_light_color = horizon * 0.8
 	environment.fog_density = 0.007 if night else 0.0045
-	environment.fog_sky_affect = 0.25
+	environment.fog_sky_affect = 0.08
 	world.environment = environment
 	add_child(world)
 	sun = DirectionalLight3D.new()
@@ -320,8 +545,8 @@ func _boundary() -> void:
 	gate.instance(self)
 
 
-func _streetlights(night: bool) -> void:
-	for p: Vector2 in [Vector2(-15.5, -2.0), Vector2(-15.5, 15.0), Vector2(15.5, -11.5), Vector2(15.5, 11.0)]:
+func _streetlights(night: bool, spots: Array[Vector2]) -> void:
+	for p: Vector2 in spots:
 		var toward := -signf(p.x)
 		var k := Kit.new()
 		var pole := Mats.worn("pole", Color(0.2, 0.23, 0.26), 0.55, 0.7, 1.0)
@@ -461,6 +686,36 @@ func _zones(contract: Dictionary) -> void:
 	for r: Rect2 in contract["storage"]:
 		_outline(r, blue, "Складирование снега", 0.38)
 	_outline(Contracts.RETURN_ZONE, green, "Возврат техники", 0.44)
+	_fade_near(zone_lines)
+	# Цели маршрутов: куда должен быть открыт проезд к концу смены
+	var mark := Mats.glow("route_mark", Color(0.3, 1.0, 0.8), 1.3)
+	for route: Array in contract["routes"]:
+		var at: Vector2 = route[1]
+		var k := Kit.new()
+		k.cylinder(mark, Transform3D(Basis(Vector3.RIGHT, PI), Vector3(0, 2.55, 0)), 0.2, 0.34, 4, 0.0)
+		var node := Node3D.new()
+		node.position = Vector3(at.x, 0, at.y)
+		zone_lines.add_child(node)
+		k.instance(node)
+		var l := Label3D.new()
+		l.text = route[0]
+		l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		l.font_size = 40
+		l.pixel_size = 0.006
+		l.outline_size = 10
+		l.modulate = Color(0.55, 1.0, 0.85)
+		l.position = Vector3(0, 2.95, 0)
+		l.visibility_range_begin = 5.0
+		node.add_child(l)
+
+
+func _fade_near(node: Node3D) -> void:
+	# Подписи зон не должны заслонять обзор из кабины
+	for child in node.get_children():
+		if child is Label3D:
+			child.visibility_range_begin = 9.0
+		else:
+			_fade_near(child)
 
 
 func _outline(r: Rect2, mat: Material, caption: String, y: float) -> void:

@@ -15,6 +15,7 @@ var high_height := 17.0
 var look_yaw := 0.0
 var look_pitch := -0.2
 var sensitivity := 1.0
+var screen_shift := 0.0   # м: в меню и гараже машина уходит правее панели
 var _follow_yaw := 0.0
 var _focus := Vector3.ZERO
 var _blend := 1.0
@@ -31,6 +32,7 @@ func _init() -> void:
 
 func follow(loader: Loader) -> void:
 	target = loader
+	look_pitch = loader.spec.get("cab_pitch", -0.2)
 	snap()
 
 
@@ -38,7 +40,7 @@ func snap() -> void:
 	if target == null:
 		return
 	_follow_yaw = target.rear_heading()
-	_focus = target.center() + Vector3(0, 1.6, 0)
+	_focus = target.center() + Vector3(0, target.spec["look"], 0)
 	_blend = 1.0
 	update(0.016)
 
@@ -48,7 +50,7 @@ func next_mode() -> void:
 	_from = camera.transform
 	_blend = 0.0
 	look_yaw = 0.0
-	look_pitch = -0.2
+	look_pitch = target.spec.get("cab_pitch", -0.2) if target != null else -0.2
 
 
 func orbit(relative: Vector2) -> void:
@@ -71,23 +73,24 @@ func zoom(steps: float) -> void:
 func update(dt: float) -> void:
 	if target == null:
 		return
-	var forward2 := Loader.fwd(target.heading)
+	# Всё следование идёт за интерполированной позой и не зависит от частоты кадров
+	var forward2 := Loader.fwd(target.render_heading)
 	var forward := Vector3(forward2.x, 0, forward2.y)
-	_follow_yaw = lerp_angle(_follow_yaw, target.rear_heading(), minf(1.0, dt * 3.0))
-	_focus = _focus.lerp(target.center() + Vector3(0, 1.6, 0) + forward * 1.2, minf(1.0, dt * 9.0))
+	_follow_yaw = lerp_angle(_follow_yaw, target.render_rear_heading, 1.0 - exp(-dt * 3.0))
+	_focus = _focus.lerp(target.render_center + Vector3(0, target.spec["look"], 0) + forward * 1.2, 1.0 - exp(-dt * 9.0))
 	var goal: Transform3D
 	var fov := 60.0
 	if mode == 1:
 		var seat := target.model.rear.global_transform if target.is_inside_tree() else target.model.rear.transform
 		var basis := seat.basis * Basis(Vector3.UP, look_yaw) * Basis(Vector3.RIGHT, look_pitch)
-		goal = Transform3D(basis, seat * Vector3(0, 3.08, 1.3))
+		goal = Transform3D(basis, seat * (target.spec["cab"] as Vector3))
 		fov = 76.0
 	else:
 		var pos: Vector3
 		var look := _focus
 		if mode == 2:
 			var yaw := _follow_yaw + orbit_yaw - 0.45
-			look = target.center() + forward * 3.0
+			look = target.render_center + forward * 3.0
 			pos = look + Vector3(sin(yaw), 0, cos(yaw)) * high_height * 0.42 + Vector3(0, high_height, 0)
 			fov = 52.0
 		else:
@@ -97,13 +100,14 @@ func update(dt: float) -> void:
 			pos = _avoid(look, pos)
 		goal = Transform3D(Basis.looking_at(look - pos, Vector3.UP), pos)
 		if _blend >= 1.0 and dt < 0.5:
-			var smooth := minf(1.0, dt * 10.0)
+			var smooth := 1.0 - exp(-dt * 14.0)
 			goal = camera.transform.interpolate_with(goal, smooth) if camera.transform.origin.distance_to(goal.origin) < 8.0 else goal
 	if _blend < 1.0:
 		_blend = minf(1.0, _blend + dt / 0.55)
 		goal = _from.interpolate_with(goal, smoothstep(0.0, 1.0, _blend))
 	camera.transform = goal.orthonormalized()
-	camera.fov = lerpf(camera.fov, fov, minf(1.0, dt * 8.0))
+	camera.h_offset = screen_shift
+	camera.fov = lerpf(camera.fov, fov, 1.0 - exp(-dt * 8.0))
 	# Внутри кабины стёкла не мешают обзору
 	for glass in target.model.cab_glass:
 		glass.visible = mode != 1

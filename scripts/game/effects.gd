@@ -7,6 +7,7 @@ const Loader = preload("res://scripts/vehicle/loader.gd")
 var blade_dust: Array[CPUParticles3D] = []
 var wheel_dust: Array[CPUParticles3D] = []
 var snowfall: CPUParticles3D
+var plume: CPUParticles3D
 var quality := 1
 
 
@@ -61,6 +62,12 @@ func setup(with_snowfall: bool) -> void:
 		blade_dust.append(_emitter(36, puff))
 	for i in 2:
 		wheel_dust.append(_emitter(14, _flake(0.18, 0.35)))
+	plume = _emitter(220, _flake(0.3, 0.75))
+	plume.lifetime = 1.0
+	plume.spread = 6.0
+	plume.emission_sphere_radius = 0.18
+	plume.gravity = Vector3(0, -9.8, 0)
+	plume.fixed_fps = 0
 	if with_snowfall:
 		snowfall = CPUParticles3D.new()
 		snowfall.amount = 1300
@@ -95,6 +102,16 @@ func update(_dt: float, sim: SnowSim, loader: Loader) -> void:
 			e.direction = Vector3(fwd.x, 0.9, fwd.y)
 			e.initial_velocity_max = 0.5 + intensity * 1.8
 			e.scale_amount_max = 0.6 + intensity * 1.4
+	plume.emitting = loader.rotor_load > 0.02
+	if plume.emitting:
+		# Баллистика: за 1 с струя долетает ровно туда, куда модель кладёт снег
+		var from := loader.model.chute.global_position + Vector3(0, 0.85, 0)
+		var aim := Vector2(blade.x, blade.z) + Loader.fwd(loader.heading + loader.chute_angle) * loader.chute_range
+		var velocity := Vector3(aim.x - from.x, 4.9 - from.y, aim.y - from.z)
+		plume.position = from
+		plume.direction = velocity.normalized()
+		plume.initial_velocity_min = velocity.length() * 0.94
+		plume.initial_velocity_max = velocity.length() * 1.04
 	var wheels := loader.wheel_positions()
 	for i in 2:
 		var p := wheels[i + 2]
@@ -104,5 +121,6 @@ func update(_dt: float, sim: SnowSim, loader: Loader) -> void:
 
 
 func stop() -> void:
+	plume.emitting = false
 	for e in blade_dust + wheel_dust:
 		e.emitting = false

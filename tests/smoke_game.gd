@@ -240,4 +240,5 @@ func _autopilot() -> void:
 	check("остановка в зоне возврата сдаёт смену с отчётом", main.state == main.State.RESULT and main.screen != null)
 	if main.state == main.State.RESULT:
 		var r: Dictionary = shift.report()
+		print("  маршруты %s, вешки %d, штраф %d" % [str(r["routes"]), r["stakes"], r["penalty"]])
 		print("  отчёт: %.0f м², убрано %.1f т, оплата %d ₽, качество %.1f%%" % [r["area"], r["moved_kg"] / 1000.0, r["pay"], r["progress"] * 100.0])

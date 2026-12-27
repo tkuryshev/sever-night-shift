@@ -10,6 +10,16 @@ const BLADE_Z := -3.45       # середина кромки относител�
 const BLADE_W := 3.1
 const BLADE_H := 1.0
 
+var wheel_r := WHEEL_R
+var blade_z := BLADE_Z
+var blade_w := BLADE_W
+var blade_h := BLADE_H
+var track := 1.12
+var lf := 1.6
+var lr := 1.6
+var chute: Node3D        # только у ротора
+var rotor_spin: Node3D   # только у ротора
+
 var front: Node3D
 var rear: Node3D
 var blade_lift: Node3D   # высота кромки
@@ -37,6 +47,12 @@ func _init() -> void:
 	add_child(rear)
 	lens_mat = Mats.glow("headlens", Color(1.0, 0.96, 0.85), 3.0)
 	beacon_mat = Mats.glow("beacon_lens", Color(1.0, 0.55, 0.05), 3.5)
+	_build()
+	_build_guides()
+	update_links()
+
+
+func _build() -> void:
 	_build_front()
 	_build_rear()
 	_build_cab()
@@ -44,7 +60,20 @@ func _init() -> void:
 	_build_blade()
 	_build_links()
 	_build_lights()
-	update_links()
+
+
+func _build_guides() -> void:
+	## Светящиеся "усы" на краях кромки: видно, где проходит нож, из кабины и снаружи.
+	var k := Kit.new()
+	var tip := Mats.glow("guide_tip", Color(0.2, 1.0, 0.75), 2.2)
+	var stem := Mats.glow("guide_stem", Color(1.0, 0.45, 0.05), 0.8)
+	for side: float in [-1.0, 1.0]:
+		var x := side * (blade_w * 0.5 - 0.02)
+		var top := blade_h + 0.55
+		k.rod(stem, Vector3(x, blade_h * 0.8, 0.02), Vector3(x, top, 0.02), 0.014, 5)
+		k.cylinder(tip, Transform3D(Basis.IDENTITY, Vector3(x, top + 0.05, 0.02)), 0.035, 0.1, 8)
+		k.bx(tip, Vector3(x, 0.09, -0.02), Vector3(0.05, 0.07, 0.03), 0.008)
+	k.instance(blade_yaw)
 
 
 func _build_front() -> void:

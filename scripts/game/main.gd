@@ -9,6 +9,8 @@ const Hud = preload("res://scripts/ui/hud.gd")
 const UI = preload("res://scripts/ui/ui_kit.gd")
 const Bench = preload("res://scripts/sim/bench.gd")
 const BenchView = preload("res://scripts/game/bench_view.gd")
+const Specs = preload("res://scripts/vehicle/specs.gd")
+const HitchLog = preload("res://scripts/core/hitch_log.gd")
 
 enum State { MENU, PLAY, PAUSE, RESULT, BENCH }
 
@@ -38,6 +40,14 @@ var _autosave := 0.0
 var _screen_back: Callable
 var _debug_cells: MultiMeshInstance3D
 var _debug_timer := 0.0
+var vehicle_id := "loader"       # выбранная в гараже машина
+var hitches := HitchLog.new()
+var _save_thread: Thread
+var _last_usec := 0
+var _sense_timer := 0.0
+var _garage_index := 0
+var _garage_open := false
+var _garage_dragged := false
 
 
 func _ready() -> void:
@@ -85,21 +95,29 @@ func _clear_world() -> void:
 		bench_view = null
 
 
-func _build_shift(index: int) -> void:
+func _build_shift(index: int, vehicle := "") -> void:
 	_clear_world()
 	shift = Shift.new()
 	add_child(shift)
-	shift.setup(index, settings["shadows"])
+	shift.setup(index, settings["shadows"], vehicle_id if vehicle == "" else vehicle)
 	shift.rig.sensitivity = settings["mouse"]
 	_apply_quality_to_world()
 
 
 func start_contract(index: int, saved := {}) -> bool:
-	_build_shift(index)
+	_build_shift(index, saved["loader"].get("vehicle", "loader") if not saved.is_empty() else "")
 	var ok := true
+	if saved.is_empty() and shift.vehicle == "grader":
+		# Грейдер работает повёрнутым отвалом: прямой копит вал под передними колёсами
+		shift.loader.blade_angle = deg_to_rad(30.0)
+		shift.loader.blade_angle_target = shift.loader.blade_angle
+		shift.loader.place(Contracts.START_POS, Contracts.START_HEADING)
+		shift._previous_blade = shift.loader.blade_pose()
 	if not saved.is_empty():
 		ok = shift.load_state(saved)
+		vehicle_id = shift.vehicle
 	state = State.PLAY
+	shift.rig.screen_shift = 0.0
 	_autosave = 0.0
 	_close_screen()
 	hud.visible = true
@@ -107,7 +125,14 @@ func start_contract(index: int, saved := {}) -> bool:
 	return ok
 
 
+func _join_save() -> void:
+	if _save_thread != null:
+		_save_thread.wait_to_finish()
+		_save_thread = null
+
+
 func read_save() -> Dictionary:
+	_join_save()
 	if not FileAccess.file_exists(SAVE_PATH):
 		return {}
 	var file := FileAccess.open_compressed(SAVE_PATH, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
@@ -119,15 +144,32 @@ func read_save() -> Dictionary:
 	return {}
 
 
-func save_shift() -> bool:
+static func _write_save(path: String, state: Dictionary) -> bool:
+	# Сначала во временный файл: прерванная запись не портит прежнее сохранение
+	var file := FileAccess.open_compressed(path + ".tmp", FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
+	if file == null:
+		return false
+	file.store_var(state)
+	file.close()
+	return DirAccess.rename_absolute(path + ".tmp", path) == OK
+
+
+func save_shift(background := false) -> bool:
 	if shift == null or autodrive_time >= 0.0 or state == State.RESULT or state == State.MENU:
 		return false
-	var file := FileAccess.open_compressed(SAVE_PATH, FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
-	if file == null:
+	_join_save()
+	var t0 := Time.get_ticks_usec()
+	var data := shift.save_state()   # копии массивов: поток не пересекается с игрой
+	var ok := true
+	if background:
+		_save_thread = Thread.new()
+		_save_thread.start(_write_save.bind(SAVE_PATH, data))
+	else:
+		ok = _write_save(SAVE_PATH, data)
+	hitches.note("save(%s) %.1fms" % ["thread" if background else "sync", (Time.get_ticks_usec() - t0) / 1000.0])
+	if not ok:
 		push_warning("Не удалось сохранить смену: %d" % FileAccess.get_open_error())
-		return false
-	file.store_var(shift.save_state())
-	return true
+	return ok
 
 
 func continue_shift() -> bool:
@@ -158,6 +200,7 @@ func finish_shift() -> void:
 	state = State.RESULT
 	audio.silence()
 	shift.effects.stop()
+	_join_save()
 	DirAccess.remove_absolute(SAVE_PATH)
 	hud.visible = false
 	var cfg := ConfigFile.new()
@@ -181,6 +224,7 @@ func _shutdown() -> void:
 	set_process(false)
 	set_physics_process(false)
 	audio.silence()
+	_join_save()
 	await get_tree().create_timer(0.15).timeout
 	get_tree().quit()
 
@@ -216,16 +260,35 @@ func _physics_process(dt: float) -> void:
 		fine = 0.0
 		shift.loader.blade_angle_target = deg_to_rad(command[3])
 		shift.loader.blade_target = Loader.BLADE_DOWN if command[4] else Loader.BLADE_UP
+	if shift.loader.is_rotor():
+		shift.loader.chute_range = clampf(shift.loader.chute_range + (_key(KEY_T) - _key(KEY_G)) * 3.0 * dt, 3.0, 9.0)
 	shift.tick(dt, throttle, steering, turn, fine)
+	_handle_events()
 	if autodrive_time >= 0.0:
 		autodrive_samples.append(shift.last_snow_ms)
 		return
 	_autosave += dt
 	if _autosave > 60.0 and input_override.is_empty():
 		_autosave = 0.0
-		save_shift()
+		save_shift(true)
 	if shift.stopped_in_return > 1.5:
 		finish_shift()
+
+
+func _handle_events() -> void:
+	var l := shift.loader
+	for event in l.events:
+		if event.begins_with("stake"):
+			audio.hit("stake")
+			shift.level.set_stakes(l.stakes_down)
+			hud.flash("Сбита вешка: -%d ₽" % Shift.STAKE_FINE, 2.0)
+		elif event == "curb":
+			audio.hit("curb")
+		elif event == "clang":
+			audio.hit("clang")
+			if l.blade_height < 0.14 and l.curbs.size() > 0:
+				hud.flash("Упор. Если это бордюр - поднимите отвал (Пробел или X)", 2.0)
+	l.events.clear()
 
 
 func _process(dt: float) -> void:
@@ -236,21 +299,34 @@ func _process(dt: float) -> void:
 		return
 	_menu_time += dt
 	var time := Time.get_ticks_msec() / 1000.0
+	var now := Time.get_ticks_usec()
+	var real_ms := (now - _last_usec) / 1000.0
+	_last_usec = now
+	var l := shift.loader
 	if state == State.MENU:
-		shift.rig.orbit_yaw = 0.55 + sin(_menu_time * 0.06) * 0.6
-		shift.loader.animate_lights(time)
+		if not (_garage_open and _garage_dragged):
+			shift.rig.orbit_yaw = 0.55 + sin(_menu_time * 0.06) * 0.6
+		l.animate_lights(time)
 	if state == State.PLAY:
+		# Поза между двумя тиками физики - камера и модель движутся ровно при любом FPS
+		l.render_pose(Engine.get_physics_interpolation_fraction())
 		shift.update_visuals(dt, time)
-		var l := shift.loader
-		var contact := shift.sim.berm_mass
 		var scraping := 0.0
 		if l.blade_height < 0.08 and absf(l.speed) > 0.1:
-			scraping = clampf(0.25 + contact / 900.0, 0.0, 1.0) * clampf(absf(l.speed), 0.0, 1.0)
-		elif l.blocked_contact:
-			scraping = 0.5
-		audio.update(l.rpm, l.load_ratio, l.hydraulic_activity, scraping, l.speed < -0.15)
+			scraping = clampf(0.25 + shift.sim.berm_mass / 900.0, 0.0, 1.0) * clampf(absf(l.speed), 0.0, 1.0)
+		var under := shift.sim.sample_height(l.front_pos.x, l.front_pos.y)
+		var crunch := clampf(absf(l.speed) / 1.5, 0.0, 1.0) * clampf(under * 8.0, 0.15, 1.0)
+		audio.update(l.rpm, l.load_ratio, l.hydraulic_activity, scraping, l.speed < -0.15, crunch, l.rotor_load)
+		_sense_timer -= dt
+		if _sense_timer <= 0.0:
+			_sense_timer = 0.15
+			var direction := -1.0 if l.speed < -0.05 else 1.0
+			hud.set_clearance(l.clearance(direction), direction)
 		hud.update(shift, dt)
 		_update_debug_cells(dt)
+		if real_ms < 1000.0:
+			hitches.frame(real_ms, [shift.last_snow_ms, shift.sim.active_count(),
+				int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)), l.speed, l.id])
 	shift.rig.update(dt)
 
 
@@ -326,6 +402,9 @@ func _unhandled_input(event: InputEvent) -> void:
 				shift.level.zone_lines.visible = not shift.level.zone_lines.visible
 			KEY_H:
 				hud.toggle_help()
+			KEY_F9:
+				var path := hitches.dump()
+				hud.flash("Рывки записаны: %s" % path if path != "" else "Не удалось записать журнал", 5.0)
 			KEY_R:
 				var ok := shift.safe_return()
 				hud.flash("Техника переставлена, снег не изменён" if ok else "Техника возвращена на старт")
@@ -333,6 +412,9 @@ func _unhandled_input(event: InputEvent) -> void:
 				_toggle_debug_cells()
 	elif event is InputEventMouseMotion and (event.button_mask & (MOUSE_BUTTON_MASK_LEFT | MOUSE_BUTTON_MASK_RIGHT)) != 0:
 		if state == State.PLAY:
+			shift.rig.orbit(event.relative)
+		elif state == State.MENU and _garage_open:
+			_garage_dragged = true
 			shift.rig.orbit(event.relative)
 		elif state == State.BENCH:
 			bench_view.orbit(event.relative)
@@ -343,7 +425,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
 			steps = 1.0
 		if steps != 0.0:
-			if state == State.PLAY:
+			if state == State.PLAY or (state == State.MENU and _garage_open):
 				shift.rig.zoom(steps)
 			elif state == State.BENCH:
 				bench_view.zoom(steps)
@@ -352,6 +434,7 @@ func _unhandled_input(event: InputEvent) -> void:
 # ------------------------------------------------------------ Автопроезд
 
 func start_autodrive() -> void:
+	vehicle_id = "loader"
 	start_contract(0)
 	seed(12345)
 	autodrive_time = 0.0
@@ -393,6 +476,7 @@ func _finish_autodrive() -> void:
 # ------------------------------------------------------------ Экраны
 
 func _close_screen() -> void:
+	_garage_open = false
 	_screen_back = Callable()
 	if screen != null:
 		screen.queue_free()
@@ -424,6 +508,7 @@ func show_menu() -> void:
 		shift.level.zone_lines.visible = false
 		shift.rig.distance = 13.5
 		shift.rig.orbit_pitch = 0.3
+		shift.rig.screen_shift = -3.0
 	state = State.MENU
 	hud.visible = false
 	var box := _open_screen("СЕВЕР", "н о ч н а я   с м е н а")
@@ -438,16 +523,78 @@ func show_menu() -> void:
 
 
 func show_contracts() -> void:
+	if state == State.RESULT:
+		state = State.MENU
 	var box := _open_screen("Заказы", "Новая смена заменит незавершённое сохранение")
 	var cfg := ConfigFile.new()
 	cfg.load(PROGRESS_PATH)
 	for i in Contracts.LIST.size():
 		var c: Dictionary = Contracts.LIST[i]
 		var best := int(cfg.get_value(c["id"], "best_pay", 0))
-		box.add_child(UI.button("%d. %s" % [i + 1, c["title"]], func() -> void: start_contract(i), 640))
-		box.add_child(UI.label(c["desc"] + ("\nЛучший результат: %d ₽" % best if best > 0 else ""), 20, UI.MUTED))
-	box.add_child(UI.button("Назад", show_menu, 640))
+		box.add_child(UI.button("%d. %s%s" % [i + 1, c["title"], "   ·  лучший %d ₽" % best if best > 0 else ""], func() -> void: show_garage(i), 760))
+		box.add_child(UI.label(c["desc"], 18, UI.MUTED))
+	box.add_child(UI.button("Назад", show_menu, 760))
 	_screen_back = show_menu
+
+
+func show_garage(index: int, choice := "") -> void:
+	## Осмотр и сравнение техники на площадке выбранного заказа.
+	if choice == "":
+		choice = Contracts.LIST[index].get("recommend", vehicle_id)
+	if shift == null or shift.contract_index != index:
+		_build_shift(index, choice)
+		shift.level.zone_lines.visible = false
+	elif shift.vehicle != choice:
+		shift.set_vehicle(choice)
+	_garage_index = index
+	var spec := Specs.get_spec(choice)
+	shift.rig.mode = 0
+	shift.rig.distance = 8.0 if choice == "mini" else (12.5 if choice == "grader" else 10.0)
+	shift.rig.orbit_pitch = 0.24
+	shift.rig.screen_shift = -shift.rig.distance * 0.3
+	var box := _open_screen("Гараж", Contracts.LIST[index]["title"])
+	var panel: Control = screen.get_child(1)
+	panel.position.x = 30
+	screen.get_child(0).color.a = 0.12
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 6)
+	box.add_child(row)
+	for id: String in Specs.ORDER:
+		var b := UI.button(Specs.LIST[id]["name"].get_slice(" ", 0), func() -> void: show_garage(index, id), 158)
+		b.disabled = id == choice
+		row.add_child(b)
+	box.add_child(UI.label(spec["name"], 34, UI.AMBER))
+	var recommend: String = Contracts.LIST[index].get("recommend", "loader")
+	box.add_child(UI.label(spec["role"] + ("   ★ совет для этого заказа" if recommend == choice else ""), 22))
+	box.add_child(UI.label(spec["desc"], 19, UI.MUTED))
+	var grid := GridContainer.new()
+	grid.columns = 2
+	grid.add_theme_constant_override("h_separation", 18)
+	box.add_child(grid)
+	for stat: String in spec["stats"]:
+		grid.add_child(UI.label(stat, 20))
+		var bar := ProgressBar.new()
+		bar.custom_minimum_size = Vector2(330, 14)
+		bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		bar.show_percentage = false
+		bar.max_value = 1.0
+		bar.step = 0.0
+		bar.value = spec["stats"][stat]
+		bar.add_theme_stylebox_override("background", UI.style(Color(0.15, 0.18, 0.23), Color(0, 0, 0, 0), 0))
+		bar.add_theme_stylebox_override("fill", UI.style(UI.AMBER, Color(0, 0, 0, 0), 0))
+		grid.add_child(bar)
+	var turn: float = (spec["lf"] * cos(deg_to_rad(spec["steer"])) + spec["lr"]) / sin(deg_to_rad(spec["steer"]))
+	box.add_child(UI.label("Отвал %.1f м  ·  масса %.1f т  ·  радиус разворота %.1f м  ·  до %d км/ч" % [
+		spec["blade_w"], spec["mass"] / 1000.0, turn, int(spec["max_fwd"] * 3.6)], 19, UI.MUTED))
+	if spec.get("rotor", false):
+		box.add_child(UI.label("Q / E - повернуть жёлоб, T / G - дальность. Пробел - опустить ротор.", 19, UI.AMBER))
+	box.add_child(UI.button("Выйти на смену", func() -> void:
+		vehicle_id = choice
+		start_contract(index), 660))
+	box.add_child(UI.button("Назад к заказам", show_contracts, 660))
+	box.add_child(UI.label("Осмотр: мышь с зажатой кнопкой и колесо", 17, UI.MUTED))
+	_screen_back = show_contracts
+	_garage_open = true
 
 
 func show_pause() -> void:
@@ -468,11 +615,18 @@ func _show_result(r: Dictionary) -> void:
 	var seconds := int(r["time"])
 	box.add_child(UI.label("Расчищено: %.0f из %.0f м²\nУбрано из рабочей зоны: %.1f т\nПодрезано отвалом (с повторами): %.1f т\nВремя: %02d:%02d\nКачество: %d%%\nДрейф массы модели: %.6f%%" % [
 		r["area"], r["area_total"], r["moved_kg"] / 1000.0, r["pushed_kg"] / 1000.0, seconds / 60, seconds % 60,
-		int(r["progress"] * 100.0), r["drift"]], 26))
-	box.add_child(UI.label("Оплата: %d ₽%s" % [r["pay"], "  (бонус за скорость %d ₽)" % r["bonus"] if r["bonus"] > 0 else ""], 34, UI.AMBER))
+		int(r["progress"] * 100.0), r["drift"]], 22))
+	for route: Array in r["routes"]:
+		box.add_child(UI.label(("✔  %s: проезд открыт" if route[1] else "✘  %s: не проехать (-%d%%)") % ([route[0]] if route[1] else [route[0], int(Shift.ROUTE_PENALTY * 100)]),
+			22, Color(0.45, 1.0, 0.6) if route[1] else Color(1.0, 0.45, 0.35)))
+	for keep: Array in r["keep"]:
+		box.add_child(UI.label("%s: нагребли %d кг" % [keep[0], int(keep[1])], 22, UI.MUTED if keep[1] < 120.0 else Color(1.0, 0.45, 0.35)))
+	if r["stakes"] > 0:
+		box.add_child(UI.label("Сбито вешек: %d" % r["stakes"], 22, Color(1.0, 0.45, 0.35)))
+	box.add_child(UI.label("Оплата: %d ₽%s" % [r["pay"], ("  (бонус за скорость %d ₽)" % r["bonus"] if r["bonus"] > 0 else "") + ("  ·  штрафы -%d ₽" % r["penalty"] if r["penalty"] > 0 else "")], 34, UI.AMBER))
 	var index := shift.contract_index
 	box.add_child(UI.button("Повторить смену", func() -> void: start_contract(index)))
-	box.add_child(UI.button("Другой контракт", func() -> void: start_contract((index + 1) % Contracts.LIST.size())))
+	box.add_child(UI.button("Другой заказ или машина", show_contracts))
 	box.add_child(UI.button("В меню", show_menu))
 
 

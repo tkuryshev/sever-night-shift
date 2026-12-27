@@ -5,6 +5,8 @@ extends RefCounted
 ## Модуль не зависит от рендера и узлов сцены: его используют и игра, и стенд.
 
 const G := 9.81
+const BACK_END := 0.32         # м: у торцов отвала снег обтекает боковину
+const BACK_CLEARANCE := 0.035   # м: зазор тыльной стороны отвала над остатком
 const RHO_LOOSE := 200.0
 const RHO_PUSHED := 330.0   # предел уплотнения толканием отвалом
 const RHO_TRACK := 390.0    # предел уплотнения колесом
@@ -55,6 +57,7 @@ var _blade_y := 0.0
 var _blade_top := 1.0
 var _blade_active := false
 var _last_blade: Blade
+var _last_travel := 0.0
 var _blocked_mass := 0.0
 var _swept_step := 0.0
 
@@ -136,6 +139,7 @@ func _clear_work() -> void:
 	_side_list.clear()
 	_touched_list.clear()
 	_last_blade = null
+	_last_travel = 0.0
 
 
 func add_solid_rect(x0: float, z0: float, x1: float, z1: float) -> void:
@@ -257,7 +261,10 @@ func step(dt: float, previous: Blade = null, current: Blade = null) -> void:
 	flow_rate = _swept_step / maxf(dt, 1e-4)
 	swept_total += _swept_step
 	if current != null:
-		_compute_force(dt, current, forward_travel, tangent_travel)
+		if forward_travel < -0.00001:
+			_compute_force(dt, _mirrored(current, maxf(0.17, cell * 1.4)), -forward_travel, -tangent_travel)
+		else:
+			_compute_force(dt, current, forward_travel, tangent_travel)
 	else:
 		berm_mass = 0.0
 
@@ -279,12 +286,17 @@ func _release_face(current: Blade) -> void:
 		if not released:
 			var dx := current.x - _last_blade.x
 			var dz := current.z - _last_blade.z
-			var back := -sin(current.yaw) * dx - cos(current.yaw) * dz < -0.0002
-			released = back or current.y > _last_blade.y + 0.0005 or dx * dx + dz * dz > 0.25 \
+			var travel := -sin(current.yaw) * dx - cos(current.yaw) * dz
+			var back := travel < -0.0002
+			var reversed := travel > 0.0002 and _last_travel < 0.0
+			if absf(travel) > 0.0002:
+				_last_travel = travel
+			released = back or reversed or current.y > _last_blade.y + 0.0005 or dx * dx + dz * dz > 0.25 \
 				or absf(angle_difference(current.yaw, _last_blade.yaw)) > 0.001
 		if released:
 			for k in _side_list:
-				if _side[k] == 1:
+				# Назад осыпается только грань перед отвалом; вперёд после заднего хода - обе
+				if _side[k] == 1 or (_side[k] != 0 and _last_travel > 0.0):
 					_activate(k)
 	_last_blade = current.duplicate_blade() if current != null else null
 
@@ -322,6 +334,7 @@ func _mark_blade(b: Blade) -> void:
 	var rz := -sin(b.yaw)
 	var hw := b.width * 0.5
 	var rect := _cell_range(b.x, b.z, rx, rz, fx, fz, hw, -0.3, 0.3)
+	var reversing := _last_travel < 0.0
 	for j in range(rect.position.y, rect.end.y):
 		var pz := origin_z + (j + 0.5) * cell - b.z
 		for i in range(rect.position.x, rect.end.x):
@@ -330,7 +343,8 @@ func _mark_blade(b: Blade) -> void:
 			var d := px * fx + pz * fz
 			if absf(u) <= hw and d > -0.3 and d < 0.3:
 				var k := j * nx + i
-				_side[k] = 1 if d > 0.0 else 2
+				# На заднем ходу корпус отвала изолирован с обеих сторон: снег не сыплется сквозь него
+				_side[k] = 1 if d > 0.0 else (3 if reversing and d > -0.175 else 2)
 				_side_list.append(k)
 
 
@@ -350,6 +364,9 @@ func _push(a: Blade, b: Blade) -> void:
 	var us := PackedFloat32Array()
 	var ds := PackedFloat32Array()
 	var slides := PackedFloat32Array()
+	var backs := PackedByteArray()
+	# Тыльная сторона - "отвал наоборот": те же ячейки корпуса, но снег уходит назад
+	var mirror := _mirrored(b, thick)
 	for j in range(rect.position.y, rect.end.y):
 		var cz := origin_z + (j + 0.5) * cell
 		for i in range(rect.position.x, rect.end.x):
@@ -366,17 +383,29 @@ func _push(a: Blade, b: Blade) -> void:
 			var mx := (b.x + rx * u) - (a.x + arx * u)
 			var mz := (b.z + rz * u) - (a.z + arz * u)
 			var dn := mx * fx + mz * fz
-			if dn <= 0.00001 and not lowering:
-				continue  # задний ход и боковой отход не тащат вал за собой
+			var back := dn < -0.00001
+			if back:
+				# Тыльная сторона - не нож: тонкий остаток проходит под ней. И толкает она только то,
+				# во что въезжает на этом шаге, а не то, что уже осыпалось внутрь корпуса.
+				var ox := px + b.x - a.x
+				var oz := pz + b.z - a.z
+				var entering := ox * -sin(a.yaw) + oz * -cos(a.yaw) <= -thick or absf(ox * arx + oz * arz) > hw
+				# У самых торцов снег огибает боковины, а не цепляется тыльной стороной
+				if h[k] <= b.y + BACK_CLEARANCE or not entering or absf(u) > hw - BACK_END:
+					continue
+			if absf(dn) <= 0.00001 and not lowering:
+				continue  # боковое скольжение вдоль кромки снег не подрезает
 			var dt_ := mx * rx + mz * rz
 			var slide := 0.0
-			if dn > 0.00001:
-				var carried := clampf(dt_, -blade_friction * dn, blade_friction * dn)
-				slide = clampf(-(dt_ - carried) / dn, -1.3, 1.3)
+			if absf(dn) > 0.00001:
+				var carried := clampf(dt_, -blade_friction * absf(dn), blade_friction * absf(dn))
+				slide = clampf(-(dt_ - carried) / absf(dn), -1.3, 1.3)
 			idx.append(k)
-			us.append(u)
-			ds.append(d)
-			slides.append(slide)
+			# В зеркальной системе u' = -u, d' = -thick - d
+			us.append(-u if back else u)
+			ds.append(-thick - d if back else d)
+			slides.append(-slide if back else slide)
+			backs.append(1 if back else 0)
 	# Сначала снимаем всё, затем раскладываем: результат не зависит от порядка обхода
 	var amounts := PackedFloat64Array()
 	var dens := PackedFloat32Array()
@@ -384,7 +413,7 @@ func _push(a: Blade, b: Blade) -> void:
 	dens.resize(idx.size())
 	for n in idx.size():
 		var k := idx[n]
-		var excess := h[k] - b.y
+		var excess := h[k] - b.y - (BACK_CLEARANCE if backs[n] == 1 else 0.0)
 		var take := m[k] * clampf(excess / h[k], 0.0, 1.0)
 		var r := rho[k]
 		amounts[n] = take
@@ -395,6 +424,7 @@ func _push(a: Blade, b: Blade) -> void:
 	for n in idx.size():
 		var k := idx[n]
 		var take := amounts[n]
+		var face := mirror if backs[n] == 1 else b
 		# Крупный столб раскладывается частями: каждая скатывается по клину отдельно
 		var chunks := clampi(int(ceil(take / (dens[n] * area * 0.11))), 1, 10)
 		var part := take / chunks
@@ -404,13 +434,13 @@ func _push(a: Blade, b: Blade) -> void:
 		for c in chunks:
 			var ahead := cell * 0.85
 			var u2 := us[n] + slides[n] * (ahead - ds[n])
-			ahead = _avalanche_front(b, u2, ahead, part_h)
-			done = _deposit(b, u2, ahead, part, dens[n])
+			ahead = _avalanche_front(face, u2, ahead, part_h)
+			done = _deposit(face, u2, ahead, part, dens[n])
 			if not done:
-				done = _deposit(b, u2, ahead + cell * 2.0, part, dens[n])
+				done = _deposit(face, u2, ahead + cell * 2.0, part, dens[n])
 			if not done and absf(us[n]) > hw * 0.55:
 				var end := (hw + cell) * (1.0 if us[n] >= 0.0 else -1.0)
-				done = _deposit(b, end, cell, part, dens[n])
+				done = _deposit(face, end, cell, part, dens[n])
 			if not done:
 				break
 			placed += 1
@@ -429,6 +459,10 @@ func _push(a: Blade, b: Blade) -> void:
 			h[k] = vol / area
 	if idx.size() > 0:
 		changed = true
+
+
+func _mirrored(b: Blade, thick: float) -> Blade:
+	return Blade.new(b.x + sin(b.yaw) * thick, b.z + cos(b.yaw) * thick, b.yaw + PI, b.y, b.width, b.height)
 
 
 func _avalanche_front(b: Blade, u: float, d: float, extra: float) -> float:
@@ -568,7 +602,7 @@ func _relax() -> void:
 		for c in 8:
 			var q := k + offs[c]
 			var e := hk - h[q] - t_stop * dist[c]
-			if e > 0.004 and solid[q] == 0:
+			if e > 0.004 and solid[q] == 0 and not (blade_on and _side[q] == 3):
 				if s0 != 0 and _side[q] != 0 and _side[q] != s0:
 					var hi := maxf(hk, h[q])
 					if hi > _blade_y and hi < _blade_top:
@@ -692,6 +726,90 @@ func _compute_force(dt: float, b: Blade, forward: float, tangent: float) -> void
 	_force = Vector2(-fx * fn - rx * ft, -fz * fn - rz * ft)
 
 
+# ---------------------------------------------------------------- Ротор
+
+func intake(b: Blade, budget_kg: float, target: Vector2, from: Vector2) -> float:
+	## Шнек забирает снег перед кромкой и выбрасывает его в target. Масса сохраняется.
+	## Луч выброса не проходит сквозь стены и машины: снег ложится перед ними.
+	var fx := -sin(b.yaw)
+	var fz := -cos(b.yaw)
+	var rx := cos(b.yaw)
+	var rz := -sin(b.yaw)
+	var hw := b.width * 0.5
+	var rect := _cell_range(b.x, b.z, rx, rz, fx, fz, hw, -0.2, 0.4)
+	var cells := PackedInt32Array()
+	var available := 0.0
+	for j in range(rect.position.y, rect.end.y):
+		var pz := origin_z + (j + 0.5) * cell - b.z
+		for i in range(rect.position.x, rect.end.x):
+			var k := j * nx + i
+			if h[k] <= b.y + 0.004 or solid[k] != 0:
+				continue
+			var px := origin_x + (i + 0.5) * cell - b.x
+			var d := px * fx + pz * fz
+			if absf(px * rx + pz * rz) > hw or d < -0.2 or d > 0.4:
+				continue
+			cells.append(k)
+			available += m[k] * clampf((h[k] - b.y) / h[k], 0.0, 1.0)
+	if available < 0.05 or budget_kg <= 0.0:
+		return 0.0
+	var land := _throw_landing(from, target)
+	if land == Vector2.INF:
+		return 0.0
+	var share := minf(1.0, budget_kg / available)
+	var taken := 0.0
+	for k in cells:
+		var take := m[k] * clampf((h[k] - b.y) / h[k], 0.0, 1.0) * share
+		m[k] -= take
+		h[k] = m[k] / (rho[k] * area)
+		taken += take
+		_activate(k)
+	# Факел: пятно радиусом 0.8 м
+	var spots := PackedInt32Array()
+	var weights := PackedFloat64Array()
+	var total := 0.0
+	var ci := int(floor((land.x - origin_x) / cell))
+	var cj := int(floor((land.y - origin_z) / cell))
+	for j in range(cj - 6, cj + 7):
+		for i in range(ci - 6, ci + 7):
+			if i < 0 or j < 0 or i >= nx or j >= nz or solid[j * nx + i] != 0:
+				continue
+			var w := 1.0 - Vector2(i - ci, j - cj).length() / 6.5
+			if w <= 0.0:
+				continue
+			spots.append(j * nx + i)
+			weights.append(w * w)
+			total += w * w
+	for n in spots.size():
+		var k := spots[n]
+		var part := taken * weights[n] / total
+		var vol := m[k] / rho[k] + part / 260.0
+		m[k] += part
+		rho[k] = m[k] / vol
+		h[k] = vol / area
+		flowing[k] = 1
+		_activate(k)
+	changed = true
+	return taken
+
+
+func _throw_landing(from: Vector2, target: Vector2) -> Vector2:
+	var length := from.distance_to(target)
+	var steps := int(ceil(length / (cell * 2.0)))
+	var last := Vector2.INF
+	for n in range(1, steps + 1):
+		var p := from.lerp(target, float(n) / steps)
+		var k := index_at(p.x, p.y)
+		if k < 0 or solid[k] != 0:
+			# Факел имеет радиус 0,8 м: отступаем, чтобы он не перехлестнул преграду
+			if last != Vector2.INF:
+				var reach := from.distance_to(last) - 0.95
+				last = from + from.direction_to(last) * reach if reach > 0.3 else Vector2.INF
+			break
+		last = p
+	return last
+
+
 # ---------------------------------------------------------------- Колёса
 
 func compact_patch(x: float, z: float, yaw: float, half_w: float, half_l: float, travel: float) -> void:
@@ -703,12 +821,12 @@ func compact_patch(x: float, z: float, yaw: float, half_w: float, half_l: float,
 	var rx := cos(yaw)
 	var rz := -sin(yaw)
 	var rect := _cell_range(x, z, rx, rz, fx, fz, half_w, -half_l, half_l)
-	var gain := minf(1.0, travel / 0.22)
+	var gain := minf(1.0, travel / 0.3)
 	for j in range(rect.position.y, rect.end.y):
 		var pz := origin_z + (j + 0.5) * cell - z
 		for i in range(rect.position.x, rect.end.x):
 			var k := j * nx + i
-			if h[k] <= 0.03 or h[k] > 0.6 or rho[k] >= RHO_TRACK:
+			if h[k] <= 0.03 or rho[k] >= RHO_TRACK:
 				continue
 			var px := origin_x + (i + 0.5) * cell - x
 			if absf(px * rx + pz * rz) > half_w or absf(px * fx + pz * fz) > half_l:

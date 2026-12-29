@@ -51,6 +51,8 @@ var swept_total := 0.0     # суммарная масса, подрезанна
 var flow_rate := 0.0       # кг/с, подрезаемый поток за последний шаг
 var berm_mass := 0.0       # кг снега в клине перед отвалом
 var changed := true        # поверхность менялась (для визуализации)
+var flights: Array = []    # брошенный снег в полёте: [x, z, масса, осталось с]
+var airborne_mass := 0.0   # кг в воздухе (входят в общую массу)
 
 var _force := Vector2.ZERO
 var _blade_y := 0.0
@@ -125,6 +127,8 @@ func reset(depth: float, density := RHO_LOOSE) -> void:
 	flow_rate = 0.0
 	berm_mass = 0.0
 	_force = Vector2.ZERO
+	flights.clear()
+	airborne_mass = 0.0
 	changed = true
 
 
@@ -167,7 +171,7 @@ func finish_fill() -> void:
 
 
 func total_mass() -> float:
-	var t := 0.0
+	var t := airborne_mass
 	for i in nx * nz:
 		t += m[i]
 	return t
@@ -726,6 +730,107 @@ func _compute_force(dt: float, b: Blade, forward: float, tangent: float) -> void
 	_force = Vector2(-fx * fn - rx * ft, -fz * fn - rz * ft)
 
 
+# ---------------------------------------------------------------- Скоростной выброс
+
+## Снимает с клина перед отвалом долю снега на участке ширины [u0, u1] (метры от
+## середины кромки) и глубине до depth вперёд. Возвращает массу - её надо запустить launch().
+func scoop(b: Blade, u0: float, u1: float, depth: float, fraction: float) -> float:
+	var fx := -sin(b.yaw)
+	var fz := -cos(b.yaw)
+	var rx := cos(b.yaw)
+	var rz := -sin(b.yaw)
+	var reach := maxf(absf(u0), absf(u1))
+	var rect := _cell_range(b.x, b.z, rx, rz, fx, fz, reach, -0.1, depth)
+	var total := 0.0
+	for j in range(rect.position.y, rect.end.y):
+		var pz := origin_z + (j + 0.5) * cell - b.z
+		for i in range(rect.position.x, rect.end.x):
+			var k := j * nx + i
+			if h[k] <= b.y + 0.022 or solid[k] != 0:
+				continue
+			var px := origin_x + (i + 0.5) * cell - b.x
+			var u := px * rx + pz * rz
+			if u < u0 or u > u1:
+				continue
+			var d := px * fx + pz * fz
+			if d < -0.1 or d > depth:
+				continue
+			var take := m[k] * clampf((h[k] - b.y - 0.022) / h[k], 0.0, 1.0) * fraction
+			m[k] -= take
+			h[k] = m[k] / (rho[k] * area)
+			total += take
+			_activate(k)
+	if total > 0.0:
+		changed = true
+	return total
+
+
+func launch(mass: float, x: float, z: float, time: float) -> void:
+	flights.append([x, z, mass, time])
+	airborne_mass += mass
+
+
+func step_flights(dt: float) -> void:
+	var n := 0
+	while n < flights.size():
+		var f: Array = flights[n]
+		f[3] -= dt
+		if f[3] <= 0.0:
+			airborne_mass = maxf(0.0, airborne_mass - float(f[2]))
+			_land(f[0], f[1], f[2])
+			flights.remove_at(n)
+		else:
+			n += 1
+	if flights.is_empty():
+		airborne_mass = 0.0
+
+
+## Всё, что летит, ложится немедленно (перед сохранением и отчётом).
+func land_all() -> void:
+	for f: Array in flights:
+		_land(f[0], f[1], f[2])
+	flights.clear()
+	airborne_mass = 0.0
+
+
+## Упавший ком: пятно радиусом ~0,8 м. Нет свободных ячеек - ложится ближе к центру сетки.
+func _land(x: float, z: float, mass: float) -> void:
+	var ks := PackedInt32Array()
+	var ws := PackedFloat32Array()
+	var total := 0.0
+	var ci := clampi(int((x - origin_x) / cell), 7, nx - 8)
+	var cj := clampi(int((z - origin_z) / cell), 7, nz - 8)
+	for dj in range(-6, 7, 2):
+		for di in range(-6, 7, 2):
+			var w := 1.0 - float(di * di + dj * dj) / 52.0
+			if w <= 0.0:
+				continue
+			for o: int in [0, 1, nx, nx + 1]:
+				var k := (cj + dj) * nx + ci + di + o
+				if solid[k] != 0:
+					continue
+				ks.append(k)
+				ws.append(w)
+				total += w
+	if total <= 0.0:
+		for k in nx * nz:
+			if solid[k] == 0:
+				ks.append(k)
+				ws.append(1.0)
+				total = 1.0
+				break
+	for n in ks.size():
+		var k := ks[n]
+		var part := mass * ws[n] / total
+		var vol := m[k] / rho[k] + part / 240.0
+		m[k] += part
+		rho[k] = m[k] / vol
+		h[k] = vol / area
+		flowing[k] = 1
+		_activate(k)
+	changed = true
+
+
 # ---------------------------------------------------------------- Ротор
 
 func intake(b: Blade, budget_kg: float, target: Vector2, from: Vector2) -> float:
@@ -840,6 +945,7 @@ func compact_patch(x: float, z: float, yaw: float, half_w: float, half_l: float,
 # ---------------------------------------------------------------- Сохранение
 
 func get_state() -> Dictionary:
+	land_all()
 	return {"nx": nx, "nz": nz, "cell": cell, "m": m.duplicate(), "rho": rho.duplicate(),
 		"flowing": flowing.duplicate(), "queue": queue.duplicate(),
 		"initial": initial_mass, "swept": swept_total}
@@ -853,6 +959,8 @@ func set_state(state: Dictionary) -> bool:
 	if sm.size() != nx * nz or sr.size() != nx * nz:
 		return false
 	_clear_work()
+	flights.clear()
+	airborne_mass = 0.0
 	m = sm.duplicate()
 	rho = sr.duplicate()
 	for i in nx * nz:

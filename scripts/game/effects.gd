@@ -9,6 +9,8 @@ var wheel_dust: Array[CPUParticles3D] = []
 var snowfall: CPUParticles3D
 var plume: CPUParticles3D
 var quality := 1
+const TruckSpray = preload("res://scripts/game/truck_spray.gd")
+var spray: TruckSpray
 
 
 static func _flake(size: float, alpha: float) -> QuadMesh:
@@ -86,6 +88,22 @@ func setup(with_snowfall: bool) -> void:
 
 
 func update(_dt: float, sim: SnowSim, loader: Loader) -> void:
+	if loader.spec.get("truck", false):
+		# у грузовика своя струя; декоративные облачка малой техники ему не нужны
+		if spray == null:
+			spray = TruckSpray.new()
+			add_child(spray)
+		spray.visible = true
+		spray.density = [0.45, 0.8, 1.0][quality]
+		loader.model.mirrors_enabled = quality > 0
+		spray.update(_dt, loader)
+		plume.emitting = false
+		for e in blade_dust + wheel_dust:
+			e.emitting = false
+		return
+	if spray != null:
+		spray.visible = false
+		spray.clear()
 	var blade := loader.blade_pose()
 	var fwd := Loader.fwd(blade.yaw)
 	var right := Vector2(cos(blade.yaw), -sin(blade.yaw))

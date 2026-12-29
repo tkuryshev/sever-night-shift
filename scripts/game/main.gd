@@ -108,9 +108,10 @@ func _build_shift(index: int, vehicle := "") -> void:
 func start_contract(index: int, saved := {}) -> bool:
 	_build_shift(index, saved["loader"].get("vehicle", "loader") if not saved.is_empty() else "")
 	var ok := true
-	if saved.is_empty() and shift.vehicle == "grader":
-		# Грейдер работает повёрнутым отвалом: прямой копит вал под передними колёсами
-		shift.loader.blade_angle = deg_to_rad(30.0)
+	if saved.is_empty() and shift.vehicle in ["grader", "plow"]:
+		# Грейдер работает повёрнутым отвалом: прямой копит вал под передними колёсами.
+		# Грузовик в Норвегии (правостороннее движение) по умолчанию бросает вправо.
+		shift.loader.blade_angle = deg_to_rad(30.0 if shift.vehicle == "grader" else -32.0)
 		shift.loader.blade_angle_target = shift.loader.blade_angle
 		if shift is FjordShift:
 			shift._place(shift.start_pos, shift.start_heading)
@@ -286,6 +287,8 @@ func _handle_events() -> void:
 			audio.hit("stake")
 			shift.level.set_stakes(l.stakes_down)
 			hud.flash("Сбита вешка: -%d ₽" % Shift.STAKE_FINE, 2.0)
+		elif event == "gear" or event == "plow_in":
+			audio.truck_event(event, l)
 		elif event == "curb":
 			audio.hit("curb")
 		elif event == "clang":
@@ -320,7 +323,10 @@ func _process(dt: float) -> void:
 			scraping = clampf(0.25 + shift.sim.berm_mass / 900.0, 0.0, 1.0) * clampf(absf(l.speed), 0.0, 1.0)
 		var under := shift.sim.sample_height(l.front_pos.x, l.front_pos.y)
 		var crunch := clampf(absf(l.speed) / 1.5, 0.0, 1.0) * clampf(under * 8.0, 0.15, 1.0)
-		audio.update(l.rpm, l.load_ratio, l.hydraulic_activity, scraping, l.speed < -0.15, crunch, l.rotor_load)
+		if l.spec.get("truck", false):
+			audio.update_truck(dt, l, under)
+		else:
+			audio.update(l.rpm, l.load_ratio, l.hydraulic_activity, scraping, l.speed < -0.15, crunch, l.rotor_load)
 		_sense_timer -= dt
 		if _sense_timer <= 0.0:
 			_sense_timer = 0.15
@@ -393,6 +399,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		match key:
 			KEY_SPACE:
 				l.blade_target = Loader.BLADE_UP if l.blade_target < 0.2 else Loader.BLADE_DOWN
+			KEY_K:
+				if l.has_method("cycle_cruise"):
+					var kmh: float = l.cycle_cruise()
+					hud.flash("Круиз: %d км/ч" % kmh if kmh > 0.0 else "Круиз выключен", 1.5)
 			KEY_C:
 				shift.rig.next_mode()
 				hud.flash("Камера: %s" % shift.rig.NAMES[shift.rig.mode], 1.2)
@@ -581,9 +591,12 @@ func show_garage(index: int, choice := "") -> void:
 		shift.set_vehicle(choice)
 	_garage_index = index
 	var spec := Specs.get_spec(choice)
+	if shift.loader.model.has_method("set_showroom") and not shift.loader.model.has_meta("showroom"):
+		shift.loader.model.set_meta("showroom", true)
+		shift.loader.model.set_showroom()
 	shift.rig.mode = 0
-	shift.rig.distance = 8.0 if choice == "mini" else (12.5 if choice == "grader" else 10.0)
-	shift.rig.orbit_pitch = 0.24
+	shift.rig.distance = spec.get("cam_dist", 8.0 if choice == "mini" else (12.5 if choice == "grader" else 10.0))
+	shift.rig.orbit_pitch = 0.2 if choice == "plow" else 0.24
 	shift.rig.screen_shift = -shift.rig.distance * 0.3
 	var box := _open_screen("Гараж", Contracts.LIST[index]["title"])
 	var panel: Control = screen.get_child(1)
@@ -593,7 +606,8 @@ func show_garage(index: int, choice := "") -> void:
 	row.add_theme_constant_override("separation", 6)
 	box.add_child(row)
 	for id: String in Specs.ORDER:
-		var b := UI.button(Specs.LIST[id]["name"].get_slice(" ", 0), func() -> void: show_garage(index, id), 158)
+		var b := UI.button(Specs.LIST[id]["name"].get_slice(" ", 0), func() -> void: show_garage(index, id), 126)
+		b.add_theme_font_size_override("font_size", 17)
 		b.disabled = id == choice
 		row.add_child(b)
 	box.add_child(UI.label(spec["name"], 34, UI.AMBER))
@@ -621,6 +635,8 @@ func show_garage(index: int, choice := "") -> void:
 		spec["blade_w"], spec["mass"] / 1000.0, turn, int(spec["max_fwd"] * 3.6)], 19, UI.MUTED))
 	if spec.get("rotor", false):
 		box.add_child(UI.label("Q / E - повернуть жёлоб, T / G - дальность. Пробел - опустить ротор.", 19, UI.AMBER))
+	if spec.get("truck", false):
+		box.add_child(UI.label("K - круиз 20 / 40 / 55. Бросает снег от ~25 км/ч повёрнутым отвалом.", 19, UI.AMBER))
 	box.add_child(UI.button("Выйти на смену", func() -> void:
 		vehicle_id = choice
 		start_contract(index), 660))
@@ -740,6 +756,8 @@ func _apply_quality_to_world() -> void:
 		shift.level.set_shadows(settings["shadows"], [32.0, 50.0, 75.0][q])
 		shift.level.environment.glow_enabled = q > 0
 		shift.rig.sensitivity = settings["mouse"]
+		if shift.effects != null:
+			shift.effects.quality = q
 
 
 func show_settings(back: Callable) -> void:

@@ -235,3 +235,29 @@ func hit(kind: String) -> void:
 func silence() -> void:
 	for p: AudioStreamPlayer in all_players().values():
 		p.stop()
+	if truck != null:
+		truck.silence()
+
+
+# ------------------------------------------------------------ Грузовик
+
+const TruckAudio = preload("res://scripts/game/truck_audio.gd")
+var truck: TruckAudio
+
+
+func _truck() -> TruckAudio:
+	if truck == null:
+		truck = TruckAudio.new()
+		add_child(truck)
+	return truck
+
+
+func update_truck(dt: float, l: Node3D, under: float) -> void:
+	for p: AudioStreamPlayer in [engine, engine_load, hydraulic, scrape, crunch, rotor]:
+		p.stop()
+	_truck().update(dt, l, under)
+	_level(beeper, 0.22 if l.speed < -0.15 else 0.0)
+
+
+func truck_event(event: String, l: Node3D) -> void:
+	_truck().event(event, l)

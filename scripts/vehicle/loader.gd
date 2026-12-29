@@ -75,8 +75,23 @@ var grade := 0.0               # уклон по ходу: > 0 подъём
 func _init(vehicle_id := "loader") -> void:
 	id = vehicle_id if Specs.LIST.has(vehicle_id) else "loader"
 	spec = Specs.get_spec(id)
-	model = Model.new() if id == "loader" else FleetModel.create(id)
+	model = _make_model()
 	add_child(model)
+
+
+func _make_model() -> Node3D:
+	return Model.new() if id == "loader" else FleetModel.create(id)
+
+
+## Что техника делает со снегом сверх толкания отвалом (грузовик - скоростной выброс).
+func after_snow(_dt: float, _sim: SnowSim, _blade: SnowSim.Blade) -> void:
+	pass
+
+
+static func create(vehicle_id: String) -> Node3D:
+	if Specs.LIST.get(vehicle_id, {}).get("truck", false):
+		return load("res://scripts/vehicle/truck.gd").new(vehicle_id)
+	return load("res://scripts/vehicle/loader.gd").new(vehicle_id)
 
 
 static func fwd(yaw: float) -> Vector2:

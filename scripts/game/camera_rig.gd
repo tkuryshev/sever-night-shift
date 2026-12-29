@@ -20,6 +20,7 @@ var screen_shift := 0.0   # м: в меню и гараже машина ухо�
 var _follow_yaw := 0.0
 var _focus := Vector3.ZERO
 var _blend := 1.0
+var _boost := 0.0             # отъезд камеры на скорости
 var _from := Transform3D.IDENTITY
 
 
@@ -34,6 +35,12 @@ func _init() -> void:
 func follow(loader: Loader) -> void:
 	target = loader
 	look_pitch = loader.spec.get("cab_pitch", -0.2)
+	if loader.spec.has("cam_dist"):
+		distance = loader.spec["cam_dist"]
+		orbit_pitch = 0.3
+	else:
+		distance = minf(distance, 12.0)
+	_boost = 0.0
 	snap()
 
 
@@ -42,6 +49,8 @@ func snap() -> void:
 		return
 	_follow_yaw = target.rear_heading()
 	_focus = target.center() + Vector3(0, target.spec["look"], 0)
+	var f := Loader.fwd(target.heading) * float(target.spec.get("focus", 1.2))
+	_focus += Vector3(f.x, 0, f.y)
 	_blend = 1.0
 	update(0.016)
 
@@ -68,7 +77,7 @@ func zoom(steps: float) -> void:
 	if mode == 2:
 		high_height = clampf(high_height + steps * 1.5, 9.0, 30.0)
 	else:
-		distance = clampf(distance + steps, 6.0, 24.0)
+		distance = clampf(distance + steps, 6.0, 30.0)
 
 
 func update(dt: float) -> void:
@@ -78,7 +87,7 @@ func update(dt: float) -> void:
 	var forward2 := Loader.fwd(target.render_heading)
 	var forward := Vector3(forward2.x, 0, forward2.y)
 	_follow_yaw = lerp_angle(_follow_yaw, target.render_rear_heading, 1.0 - exp(-dt * 3.0))
-	_focus = _focus.lerp(target.render_center + Vector3(0, target.spec["look"], 0) + forward * 1.2, 1.0 - exp(-dt * 9.0))
+	_focus = _focus.lerp(target.render_center + Vector3(0, target.spec["look"], 0) + forward * float(target.spec.get("focus", 1.2)), 1.0 - exp(-dt * 9.0))
 	var goal: Transform3D
 	var fov := 60.0
 	if mode == 1:
@@ -96,8 +105,11 @@ func update(dt: float) -> void:
 			fov = 52.0
 		else:
 			var yaw := _follow_yaw + orbit_yaw
-			var flat := cos(orbit_pitch) * distance
-			pos = look + Vector3(sin(yaw) * flat, sin(orbit_pitch) * distance, cos(yaw) * flat)
+			_boost = lerpf(_boost, clampf((absf(target.speed) - 4.0) / 12.0, 0.0, 1.0) * 3.5, 1.0 - exp(-dt * 1.5))
+			var dist := distance + _boost
+			fov += _boost * 1.5
+			var flat := cos(orbit_pitch) * dist
+			pos = look + Vector3(sin(yaw) * flat, sin(orbit_pitch) * dist, cos(yaw) * flat)
 			pos = _avoid(look, pos)
 		if ground_fn.is_valid():
 			pos.y = maxf(pos.y, float(ground_fn.call(pos.x, pos.z)) + 1.3)
@@ -114,6 +126,8 @@ func update(dt: float) -> void:
 	# Внутри кабины стёкла не мешают обзору
 	for glass in target.model.cab_glass:
 		glass.visible = mode != 1
+	if target.model.has_method("set_cab_view"):
+		target.model.set_cab_view(mode == 1)
 
 
 func _avoid(from: Vector3, to: Vector3) -> Vector3:

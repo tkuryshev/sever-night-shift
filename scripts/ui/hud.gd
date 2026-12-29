@@ -50,7 +50,7 @@ func _ready() -> void:
 	var help := UI.panel(self, Control.PRESET_BOTTOM_RIGHT)
 	_help = help.get_parent()
 	help.add_child(UI.label("УПРАВЛЕНИЕ  (H - скрыть)", 17, UI.AMBER))
-	help.add_child(UI.label("W / S  ход, тормоз, задний\nA / D  руль     Q / E  угол отвала\nПробел  отвал вверх / вниз\nZ / X  высота точно\nC камера · мышь с кнопкой - обзор\nF фары · B маяк · V зоны\nR вытащить технику · Esc пауза\nF3 диагностика · F4 активный снег\nF9 записать рывок в файл\nM вся карта (Нордвик)\nРотор: Q/E жёлоб, T/G дальность", 20))
+	help.add_child(UI.label("W / S  ход, тормоз, задний\nA / D  руль     Q / E  угол отвала\nПробел  отвал вверх / вниз\nZ / X  высота точно\nC камера · мышь с кнопкой - обзор\nF фары · B маяк · V зоны\nR вытащить технику · Esc пауза\nF3 диагностика · F4 активный снег\nF9 записать рывок в файл\nM вся карта (Нордвик)\nРотор: Q/E жёлоб, T/G дальность\nГрузовик: K круиз", 20))
 	var diag := UI.panel(self, Control.PRESET_TOP_RIGHT)
 	_diag_panel = diag.get_parent()
 	_diag = UI.label("", 19)
@@ -141,6 +141,10 @@ func update(shift: Shift, dt: float) -> void:
 	var tool_line := side if l.is_rotor() else "%+.0f° (%s)" % [rad_to_deg(l.blade_angle), side]
 	_info.text = "%s\nХод: %s  ·  камера: %s\nОтвал: %s\nКромка: %.0f см (%s)%s" % [l.spec["name"], gear, shift.rig.NAMES[shift.rig.mode],
 		tool_line, l.blade_height * 100.0, blade_state, ("\nПРОБУКСОВКА - сдайте назад по своей колее" if l.slipping > 0.1 else "") + ("\nКолёса на куче: %d см" % int(maxf(l.axle_lift(true), l.axle_lift(false)) * 100.0) if maxf(l.axle_lift(true), l.axle_lift(false)) > 0.15 else "")]
+	if l.spec.get("truck", false):
+		_info.text += "\n%s · %d об/мин%s%s\nВыброс: %s" % ["R" if l.gear < 0 else "D%d" % (l.gear + 1), int(l.engine_rpm),
+			" · круиз %d" % l.cruise_kmh if l.cruise_kmh > 0.0 else "", " · ретардер" if l.retarder > 0.05 and absf(l.speed) > 1.0 else "",
+			"%.1f т/с" % (l.cast_rate / 1000.0) if l.cast_rate > 80.0 else ("нет (нужна скорость и угол)" if l.blade_height < 0.14 else "отвал поднят")]
 	_load.value = l.load_ratio
 	_diag_timer -= dt
 	if diagnostics and _diag_timer <= 0.0:

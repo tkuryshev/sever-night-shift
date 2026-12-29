@@ -89,7 +89,7 @@ func set_vehicle(vehicle_id: String) -> void:
 	if loader != null:
 		remove_child(loader)
 		loader.queue_free()
-	loader = Loader.new(vehicle_id)
+	loader = Loader.create(vehicle_id)
 	vehicle = loader.id
 	loader.rects = level.rects
 	loader.circles = level.circles
@@ -208,6 +208,8 @@ func tick(dt: float, throttle: float, steering: float, blade_turn: float, blade_
 	var t0 := Time.get_ticks_usec()
 	_run_rotor(dt, blade)
 	sim.step(dt, _previous_blade, blade)
+	loader.after_snow(dt, sim, blade)
+	sim.step_flights(dt)
 	var now := loader.wheel_positions()
 	var tire: float = loader.spec["tire_w"]
 	for i in 4:
@@ -338,6 +340,8 @@ func zone_progress(r: Rect2) -> float:
 
 
 func report() -> Dictionary:
+	if sim.airborne_mass > 0.0:
+		sim.land_all()
 	scan(zone_cells.size())
 	update_routes(true)
 	var p := progress()

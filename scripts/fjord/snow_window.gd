@@ -187,7 +187,45 @@ func height_world(x: float, z: float) -> float:
 	return float(t["m"][n]) / (float(t["rho"][n]) * area)
 
 
+## Брошенный снег может упасть уже за окном - тогда прямо в тайл.
+func _land(x: float, z: float, mass: float) -> void:
+	var i := int(floor((x - origin_x) / cell))
+	var j := int(floor((z - origin_z) / cell))
+	if i >= 8 and j >= 8 and i < nx - 8 and j < nz - 8:
+		super._land(x, z, mass)
+		return
+	var coord := tile_of(x, z)
+	if not tiles.has(coord) or in_window(coord):
+		super._land(x, z, mass)
+		return
+	var t: Dictionary = tiles[coord]
+	var tm: PackedFloat64Array = t["m"]
+	var tr: PackedFloat32Array = t["rho"]
+	var blocked: PackedByteArray = t["solid"]
+	var ci := clampi(int((x - coord.x * TILE_M) / cell), 6, TS - 7)
+	var cj := clampi(int((z - coord.y * TILE_M) / cell), 6, TS - 7)
+	var ks := PackedInt32Array()
+	for dj in range(-6, 7):
+		for di in range(-6, 7):
+			var k := (cj + dj) * TS + ci + di
+			if di * di + dj * dj <= 36 and blocked[k] == 0:
+				ks.append(k)
+	if ks.is_empty():
+		super._land(x, z, mass)
+		return
+	for k in ks:
+		var part := mass / ks.size()
+		var vol := tm[k] / tr[k] + part / 240.0
+		tm[k] += part
+		tr[k] = tm[k] / vol
+	t["m"] = tm
+	t["rho"] = tr
+	t["dirty"] = true
+	t.erase("h")
+
+
 func get_world_state() -> Dictionary:
+	land_all()
 	flush()
 	var out := {}
 	for coord: Vector2i in tiles:
@@ -200,6 +238,8 @@ func get_world_state() -> Dictionary:
 func set_world_state(state: Dictionary) -> bool:
 	if not state.has("tiles"):
 		return false
+	flights.clear()
+	airborne_mass = 0.0
 	for coord: Vector2i in state["tiles"]:
 		if not tiles.has(coord):
 			return false

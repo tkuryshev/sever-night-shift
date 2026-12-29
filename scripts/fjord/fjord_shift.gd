@@ -290,7 +290,7 @@ func set_vehicle(vehicle_id: String) -> void:
 	if loader != null:
 		remove_child(loader)
 		loader.queue_free()
-	loader = Loader.new(vehicle_id)
+	loader = Loader.create(vehicle_id)
 	vehicle = loader.id
 	loader.circles = level.circles
 	loader.stakes = level.stake_points
@@ -335,6 +335,8 @@ func tick(dt: float, throttle: float, steering: float, blade_turn: float, blade_
 		_previous_blade = blade
 	_run_rotor(dt, blade)
 	sim.step(dt, _previous_blade, blade)
+	loader.after_snow(dt, sim, blade)
+	sim.step_flights(dt)
 	var now := loader.wheel_positions()
 	var tire: float = loader.spec["tire_w"]
 	for i in 4:
